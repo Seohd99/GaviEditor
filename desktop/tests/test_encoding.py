@@ -293,8 +293,17 @@ def test_conversion_rejects_writer_without_valid_progress(result):
         transcode_to_staging(Reader(b"data"), StalledWriter(), "utf-8", "utf-8")
 
 
-@pytest.mark.parametrize("failure", ["decode", "short_read", "write"])
-def test_failed_export_preserves_source_and_existing_destination(tmp_path, monkeypatch, failure):
+@pytest.mark.parametrize(
+    ("failure", "error", "message"),
+    [
+        ("decode", UnicodeDecodeError, None),
+        ("short_read", OSError, "document read truncated"),
+        ("write", OSError, "staging write did not complete"),
+    ],
+)
+def test_failed_export_preserves_source_and_existing_destination(
+    tmp_path, monkeypatch, failure, error, message
+):
     from gavi_desktop import encoding
 
     source = tmp_path / "source.txt"
@@ -332,7 +341,7 @@ def test_failed_export_preserves_source_and_existing_destination(tmp_path, monke
 
         monkeypatch.setattr(encoding, "_write_all", fail_write)
 
-    with pytest.raises(UnicodeDecodeError if failure == "decode" else OSError):
+    with pytest.raises(error, match=message):
         export_encoded_copy(reader, destination, "utf-8")
     assert reader.read_count > 0
     assert source.read_bytes() == original
