@@ -252,3 +252,74 @@ def test_export_rejects_stale_revision_before_creating_output(tmp_path):
     with pytest.raises(OSError, match="revision"):
         export_encoded_copy(reader, tmp_path / "copy.txt", "utf-8", expected_revision=1)
     assert not list(tmp_path.iterdir())
+
+@pytest.mark.parametrize(
+    ("encoding", "data"),
+    [("utf-8", b"ok\xe2\x82"), ("utf-16-le", b"o\x00\x00\xd8"),
+     ("utf-16-be", b"\x00o\xd8\x00")],
+)
+def test_incomplete_multibyte_input_fails_at_final_decode(encoding, data):
+    with pytest.raises(UnicodeDecodeError):
+        transcode_to_staging(Reader(data), io.BytesIO(), encoding, "utf-8", chunk_size=1)
+
+
+@pytest.mark.parametrize("newline, expected", [("lf", b"\n"), ("crlf", b"\r\n"), ("cr", b"\r")])
+@pytest.mark.parametrize("data", [b"a\r\nb\r", b"a\rb\r"])
+def test_cr_at_chunk_boundary_and_end_of_file(newline, expected, data):
+    output = io.BytesIO()
+    transcode_to_staging(Reader(data), output, "utf-8", "utf-8", newline=newline, chunk_size=2)
+    assert output.getvalue() == b"a" + expected + b"b" + expected
+
+
+class ShortReader(Reader):
+    def read(self, offset, length):
+        return super().read(offset, max(0, length - 1))
+
+
+def test_detection_and_conversion_reject_short_reads():
+    with pytest.raises(OSError, match="truncated"):
+        detect_encoding(ShortReader(b"data"))
+    with pytest.raises(OSError, match="truncated"):
+        transcode_to_staging(ShortReader(b"data"), io.BytesIO(), "utf-8", "utf-8", chunk_size=2)
+
+
+@pytest.mark.parametrize("result", [None, 0, -1, 100])
+def test_conversion_rejects_writer_without_valid_progress(result):
+    class StalledWriter:
+        def write(self, _data):
+            return result
+
+    with pytest.raises(OSError, match="write did not complete"):
+        transcode_to_staging(Reader(b"data"), StalledWriter(), "utf-8", "utf-8")
+
+
+@pytest.mark.parametrize("failure", ["decode", "short_read", "write"])
+def test_failed_export_preserves_source_and_existing_destination(tmp_path, monkeypatch, failure):
+    from gavi_desktop import encoding
+
+    source = tmp_path / "source.txt"
+    destination = tmp_path / "destination.txt"
+    original = b"valid\xe2\x82" if failure == "decode" else b"valid data"
+    source.write_bytes(original)
+    destination.write_bytes(b"existing destination")
+    reader = ShortReader(original) if failure == "short_read" else Reader(original)
+
+    if failure == "write":
+        def fail_write(writer, data):
+            if data:
+                writer.write(data[:1])
+                raise OSError("staging write did not complete")
+
+        monkeypatch.setattr(encoding, "_write_all", fail_write)
+
+    with pytest.raises(UnicodeDecodeError if failure == "decode" else OSError):
+        export_encoded_copy(reader, destination, "utf-8")
+    assert source.read_bytes() == original
+    assert destination.read_bytes() == b"existing destination"
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["destination.txt", "source.txt"]
+
+
+def test_detection_rejects_incomplete_sequence_in_complete_sample():
+    guess = detect_encoding(Reader(b"ascii\xe2\x82"))
+    assert guess.complete_sample
+    assert "utf-8" not in guess.candidates
