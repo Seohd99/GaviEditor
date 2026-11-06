@@ -1,0 +1,88 @@
+﻿{
+  "environment": {
+    "platform": "Windows-11-10.0.26200-SP0",
+    "python": "3.12.15",
+    "pyside": "6.12.0",
+    "qt_platform": "offscreen",
+    "engine": "native",
+    "native_path": "dist\\gaviEditor\\_internal\\gavi_core\\gavi_core.pyd"
+  },
+  "workload": {
+    "bytes": 4000000,
+    "lines": 50000,
+    "line_bytes_including_lf": 80,
+    "newline": "LF",
+    "viewport": [
+      984,
+      659
+    ],
+    "requested_events": 100,
+    "interval_ms": 20,
+    "angle_delta_y": -120,
+    "index_mode": "complete",
+    "index_at_start": {
+      "scanned_bytes": 4000000,
+      "lines": 50001,
+      "running": false,
+      "complete": true,
+      "cancelled": false,
+      "error": null
+    },
+    "index_at_end": {
+      "scanned_bytes": 4000000,
+      "lines": 50001,
+      "running": false,
+      "complete": true,
+      "cancelled": false,
+      "error": null
+    },
+    "final_offset": 24000
+  },
+  "measurements": {
+    "wheel_send_event_handler_ms": {
+      "count": 100,
+      "mean_ms": 0.15287299996998627,
+      "p95_ms": 0.204699999812874,
+      "p99_ms": 0.37319999955798266
+    },
+    "paint_handler_ms": {
+      "count": 100,
+      "mean_ms": 0.14326600001368206,
+      "p95_ms": 0.21430000015243422,
+      "p99_ms": 0.24279999979626155
+    },
+    "oldest_input_to_next_paint_ms": {
+      "count": 100,
+      "mean_ms": 3.8728569999966567,
+      "p95_ms": 4.704900000433554,
+      "p99_ms": 6.303199999820208
+    },
+    "paint_to_paint_interval_ms": {
+      "count": 99,
+      "mean_ms": 20.841207070708435,
+      "p95_ms": 22.777400000450143,
+      "p99_ms": 23.89279999988503
+    },
+    "paint_count": 100,
+    "event_delivery_elapsed_ms": 2072.7477000000363,
+    "last_input_state": {
+      "pending_lines": 0,
+      "wheel_request_active": true,
+      "offset": 23760,
+      "paints": 99
+    },
+    "drain_after_last_input_ms": 3.5371999993003556,
+    "paints_after_last_input": 1,
+    "offset_after_drain": 24000,
+    "inputs_without_next_paint": 0
+  },
+  "notes": [
+    "sendEvent is synchronous handler time, not input-to-display latency",
+    "oldest input to next paint is not necessarily that input's completed scroll or display presentation",
+    "paint intervals include timer pacing and asynchronous reads; offscreen is not display presentation",
+    "synthetic QWheelEvent inputs are not physical mouse measurements",
+    "drain means no tracked wheel request or pending lines after processEvents, not display presentation",
+    "events may coalesce into fewer paints; OS file cache is uncontrolled",
+    "percentiles use nearest rank; warmup includes file open and first paint"
+  ]
+}

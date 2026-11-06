@@ -1,0 +1,592 @@
+"""Serialize edit operations and bounded viewport reads off the GUI thread."""
+
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event, RLock
+
+from PySide6.QtCore import QObject, Signal
+
+from .csv_records import CsvPageStore, detect_separator
+from .edit_page import read_edit_page
+from .editing import EditingSession, is_boundary, preferred_newline
+from .encoding import detect_encoding, export_encoded_copy
+from .model import ScrollCancelled, move_lines, read_viewport
+
+_NO_PUBLISH = object()
+
+
+class EditController(QObject):
+    updated = Signal(object, object, bool, int)
+    copied = Signal(str)
+    failed = Signal(str)
+    cleanup_warning = Signal(str)
+    settled = Signal()
+    status = Signal(bool, int)
+    save_finished = Signal(object, object)
+    encoding_detected = Signal(object)
+    export_finished = Signal(object, object)
+    csv_ready = Signal(int, object)
+    csv_page_ready = Signal(object, object)
+    csv_page_failed = Signal(object, str)
+    csv_edited = Signal(int)
+    csv_edit_failed = Signal(str)
+    csv_cell_page_ready = Signal(object, object, object)
+    search_finished = Signal(object, object)
+    position_ready = Signal(object, object, object, object)
+    viewport_line_ready = Signal(object, object, object)
+    newline_ready = Signal(object, object, object)
+    format_promoted = Signal()
+    format_changed = Signal(str, bool)
+
+    def __init__(self, factory, path=None, parent=None, *, manual_utf8=False,
+                 view_encoding="utf-8", manual_encoding=False, open_control=None,
+                 expected_source=None):
+        super().__init__(parent)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gavi-edit")
+        self._position_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gavi-position")
+        self._lock = RLock()
+        self._active = set()
+        self._closed = False
+        self._session = None
+        self._top = 0
+        self._rows = 30
+        self._factory = factory
+        self._path = path
+        self._manual_utf8 = manual_utf8
+        self._view_encoding = view_encoding
+        self._manual_encoding = manual_encoding
+        self._open_control = open_control
+        self._expected_source = expected_source
+        self._started = False
+        self._wheel_lines = 0
+        self._wheel_queued = False
+        self._scroll_generation = 0
+        self._csv_store = None
+        self._csv_generation = 0
+        self._csv_cancel = Event()
+        self._search_cancel = Event()
+        self._position_cancel = Event()
+        self._position_future = None
+        self._position_pending = None
+        self._newline_cache = None
+        self._newline_scanner = None
+        from .position import PositionIndex
+
+        self._position_index = PositionIndex()
+
+    def start(self):
+        if self._started:
+            raise RuntimeError("controller already started")
+        self._started = True
+        self._submit(self._open, self._factory, self._path)
+
+    def _submit(self, operation, *args):
+        with self._lock:
+            if self._closed:
+                return False
+            future = self._pool.submit(self._run, operation, args)
+            self._active.add(future)
+            future.add_done_callback(self._forget)
+            return True
+
+    def _forget(self, future):
+        with self._lock:
+            self._active.discard(future)
+
+    def idle(self):
+        with self._lock:
+            return not self._active and self._position_future is None
+
+    def close(self):
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._csv_cancel.set()
+            self._search_cancel.set()
+            self._position_cancel.set()
+            self._position_pending = None
+            self._position_pool.shutdown(wait=False, cancel_futures=True)
+            if self._open_control is not None:
+                self._open_control.cancel()
+            future = self._pool.submit(self._dispose)
+            self._active.add(future)
+            future.add_done_callback(self._forget)
+            self._pool.shutdown(wait=False, cancel_futures=False)
+
+    def _dispose(self):
+        self._position_pool.shutdown(wait=True, cancel_futures=True)
+        session, self._session = self._session, None
+        if session is not None:
+            from .encoded_document import EncodedDocument
+
+            if isinstance(session.document, EncodedDocument):
+                session.document.close()
+
+    def wait(self):
+        self._pool.shutdown(wait=True, cancel_futures=False)
+        self._position_pool.shutdown(wait=True, cancel_futures=True)
+
+    def locate(self, revision, caret, top):
+        with self._lock:
+            if self._closed or self._session is None:
+                return
+            self._position_cancel.set()
+            cancellation = Event()
+            self._position_cancel = cancellation
+            request = (self._session.document, revision, caret, top, cancellation)
+            if self._position_future is not None:
+                self._position_pending = request
+            else:
+                self._start_position(request)
+
+    def _start_position(self, request):
+        future = self._position_pool.submit(self._position_work, *request)
+        self._position_future = future
+        future.add_done_callback(self._position_done)
+
+    def _position_done(self, _future):
+        with self._lock:
+            self._position_future = None
+            request, self._position_pending = self._position_pending, None
+            if request is not None and not self._closed:
+                self._start_position(request)
+
+    def _position_work(self, document, revision, caret, top, cancellation):
+        try:
+            line, column = self._position_index.locate(document, revision, caret, cancellation.is_set)
+        except InterruptedError:
+            return
+        except Exception:  # noqa: BLE001 - unavailable positions must not interrupt editing
+            if not cancellation.is_set():
+                self.position_ready.emit(revision, caret, None, None)
+                self.viewport_line_ready.emit(revision, top, None)
+            return
+        if cancellation.is_set():
+            return
+        self.position_ready.emit(revision, caret, line, column)
+        complete = True
+        try:
+            from .position import sample_newlines
+
+            if self._newline_cache is not None and self._newline_cache[0] == revision:
+                _, newline, complete = self._newline_cache
+            else:
+                newline, complete = sample_newlines(document, revision, cancellation.is_set)
+                if newline == "혼합":
+                    complete = True
+                self._newline_cache = (revision, newline, complete)
+            if not cancellation.is_set():
+                self.newline_ready.emit(revision, newline, complete)
+        except InterruptedError:
+            return
+        except Exception:  # noqa: BLE001 - unavailable newline information is nonfatal
+            if not cancellation.is_set():
+                self.newline_ready.emit(revision, None, False)
+        try:
+            top_line, _ = self._position_index.locate(document, revision, top, cancellation.is_set)
+        except InterruptedError:
+            return
+        except Exception:  # noqa: BLE001 - unavailable line numbers must not interrupt editing
+            top_line = None
+        if not cancellation.is_set():
+            self.viewport_line_ready.emit(revision, top, top_line)
+        if cancellation.is_set() or complete:
+            return
+        try:
+            from .newline_scan import NewlineScanner
+
+            if self._newline_scanner is None or self._newline_scanner.revision != revision:
+                self._newline_scanner = NewlineScanner(document, revision=revision)
+            newline = self._newline_scanner.scan(cancellation.is_set)
+            if not cancellation.is_set():
+                self._newline_cache = (revision, newline, True)
+                self.newline_ready.emit(revision, newline, True)
+        except InterruptedError:
+            return
+        except Exception:  # noqa: BLE001 - preserve the labelled sample on scan failure
+            return
+
+    def _run(self, operation, args):
+        try:
+            result = operation(*args)
+            if self._session is not None and result is not _NO_PUBLISH:
+                self._publish(result is not False)
+        except Exception as exc:  # noqa: BLE001 - worker errors must reach the UI
+            self.failed.emit(str(exc))
+        finally:
+            if self._session is not None:
+                self.status.emit(self._session.document.modified, self._session.document.size)
+            self.settled.emit()
+
+    def _open(self, factory, path):
+        if path is not None and self._view_encoding != "utf-8":
+            from .encoded_document import EncodedDocument
+            from .encoded_save import TrackedSource
+            from .encoded_snapshot import prepare_encoded_snapshot
+
+            source = TrackedSource(path)
+            snapshot = None
+            try:
+                if self._expected_source is not None and source._fingerprint != self._expected_source:
+                    raise OSError("파일이 열린 뒤 외부에서 변경되었습니다. 다시 여세요.")
+                guess = detect_encoding(source)
+                if (not self._manual_encoding and guess.confidence == "ambiguous" and
+                        guess.encoding != "ascii"):
+                    raise ValueError("인코딩이 모호합니다. 원본 인코딩을 수동으로 선택한 뒤 편집하세요.")
+                if self._open_control is None:
+                    raise RuntimeError("인코딩 변환 진행 상태를 사용할 수 없습니다.")
+                snapshot = prepare_encoded_snapshot(source, self._view_encoding, source_bom=guess.bom,
+                                                    cancelled=self._open_control.is_cancelled,
+                                                    progress=self._open_control.update)
+                source.close_read()
+                if self._open_control.is_cancelled() or not source.check_unchanged():
+                    raise InterruptedError("편집 준비가 취소되었거나 원본이 변경되었습니다.")
+                document = EncodedDocument(factory(snapshot.path), source, snapshot)
+            except BaseException:
+                source.close_read()
+                if snapshot is not None:
+                    snapshot.close()
+                raise
+            self._session = EditingSession(document)
+            self.encoding_detected.emit(guess)
+            return
+        document = factory(path)
+        guess = detect_encoding(document)
+        if guess.encoding not in ("utf-8", "ascii"):
+            raise ValueError("UTF-8이 아닌 인코딩이 감지되었거나 인코딩을 판별할 수 없어 편집을 열지 않았습니다.")
+        if (guess.encoding == "utf-8" and not guess.bom and not self._manual_utf8 and
+                any(candidate in guess.candidates for candidate in ("cp949", "euc-kr"))):
+            raise ValueError("UTF-8과 한국어 인코딩이 모두 가능한 표본이라 편집을 열지 않았습니다.")
+        self._position_index.skip_bom = bool(guess.bom and guess.encoding == "utf-8")
+        self._session = EditingSession(document, start_offset=3 if self._position_index.skip_bom else 0)
+        self.encoding_detected.emit(guess)
+
+    def _publish(self, ensure_caret=True):
+        document = self._session.document
+        caret = self._session.selection.caret
+        self._top = min(self._top, document.size)
+        if not is_boundary(document, self._top):
+            self._top = caret
+        page = read_edit_page(document, self._top, self._rows, skip_bom=self._position_index.skip_bom)
+        visible = any(line.offsets[0] <= caret <= line.offsets[-1] for line in page.lines)
+        if ensure_caret and not visible:
+            self._top = self._context_start(document, caret)
+            page = read_edit_page(document, self._top, self._rows, skip_bom=self._position_index.skip_bom)
+        self.updated.emit(page, self._session.selection, document.modified, document.size)
+
+    def command(self, command, value=None):
+        self._search_cancel.set()
+        self._position_cancel.set()
+        if command == "wheel":
+            return self._queue_wheel(value)
+        with self._lock:
+            self._scroll_generation += 1
+            self._wheel_lines = 0
+        return self._submit(self._command, command, value)
+
+    def _queue_wheel(self, lines):
+        if not lines:
+            return False
+        with self._lock:
+            if self._closed:
+                return False
+            self._wheel_lines = max(-10000, min(10000, self._wheel_lines + lines))
+            if self._wheel_queued:
+                return False
+            self._wheel_queued = True
+            return self._submit(self._drain_wheel)
+
+    def _drain_wheel(self):
+        completed = False
+        try:
+            while True:
+                with self._lock:
+                    lines = self._wheel_lines
+                    self._wheel_lines = 0
+                    generation = self._scroll_generation
+                    if not lines:
+                        self._wheel_queued = False
+                        completed = True
+                        return False
+                try:
+                    self._top = move_lines(self._session.document, self._top, lines,
+                        lambda generation=generation: generation != self._scroll_generation)
+                    if self._top == self._session.document.size and self._top:
+                        self._top = read_viewport(self._session.document, self._top, self._rows).offset
+                except ScrollCancelled:
+                    continue
+                self._publish(False)
+        finally:
+            if not completed:
+                with self._lock:
+                    self._wheel_queued = False
+
+    def select(self, anchor, caret, revision):
+        self._search_cancel.set()
+        self._position_cancel.set()
+        return self._submit(self._select, anchor, caret, revision)
+
+    def search(self, text):
+        self._position_cancel.set()
+        with self._lock:
+            self._search_cancel.set()
+            self._search_cancel = Event()
+            cancellation = self._search_cancel
+        return self._submit(self._search, text, cancellation)
+
+    def _search(self, text, cancellation):
+        from .search import find_utf8
+
+        try:
+            document = self._session.document
+            found = find_utf8(document, text, self._session.selection.bounds[1], cancellation.is_set)
+            if cancellation.is_set():
+                return _NO_PUBLISH
+            if found is not None:
+                self._session.select(*found)
+            self.search_finished.emit(found, None)
+            if found is None:
+                return _NO_PUBLISH
+        except InterruptedError:
+            return _NO_PUBLISH
+        except Exception as exc:  # noqa: BLE001 - report search failures to the UI
+            self.search_finished.emit(None, str(exc))
+            return _NO_PUBLISH
+
+    def set_rows(self, rows):
+        return self._submit(self._set_rows, rows)
+
+    def seek(self, offset):
+        self._search_cancel.set()
+        self._position_cancel.set()
+        with self._lock:
+            self._scroll_generation += 1
+            self._wheel_lines = 0
+        return self._submit(self._seek, offset)
+
+    def _seek(self, offset):
+        document = self._session.document
+        offset = max(0, min(offset, document.size))
+        if offset == document.size and offset:
+            self._top = read_viewport(document, offset, self._rows).offset
+        else:
+            self._top = self._context_start(document, offset)
+        while self._top and not is_boundary(document, self._top):
+            self._top -= 1
+        return False
+
+    @staticmethod
+    def _context_start(document, offset):
+        start = max(0, offset - 65536)
+        raw = document.read(start, offset - start)
+        if len(raw) != offset - start:
+            raise OSError("document read truncated")
+        newline = max(raw.rfind(b"\n"), raw.rfind(b"\r"))
+        result = start + newline + 1 if newline >= 0 else start
+        while result and not is_boundary(document, result):
+            result -= 1
+        return result
+
+    def save(self, path, control, transaction=None):
+        return self._submit(self._save, path, control, transaction)
+
+    def save_with_encoding(self, path, target, bom, control, transaction):
+        self._position_cancel.set()
+        self._search_cancel.set()
+        return self._submit(self._save_with_encoding, path, target, bom, control, transaction)
+
+    def export(self, path, target, bom, newline, control):
+        return self._submit(self._export, path, target, bom, newline, control)
+
+    def normalize_newlines(self, newline, conversion_control, edit_control):
+        self._position_cancel.set()
+        self._search_cancel.set()
+        return self._submit(self._normalize_newlines, newline, conversion_control, edit_control)
+
+    def csv_configure(self, separator, generation):
+        with self._lock:
+            self._csv_cancel.set()
+            self._csv_cancel = Event()
+            cancellation = self._csv_cancel
+        return self._submit(self._csv_configure, separator, generation, cancellation)
+
+    def csv_page(self, start, token):
+        return self._submit(self._csv_page, start, token, self._csv_cancel)
+
+    def csv_edit(self, row, column, value, revision):
+        return self._submit(self._csv_edit, row, column, value, revision)
+
+    def csv_cell_page(self, start, end, cursor, revision, token):
+        return self._submit(self._csv_cell_page, start, end, cursor, revision, token)
+
+    def _csv_cell_page(self, start, end, cursor, revision, token):
+        try:
+            from .csv_records import read_cell_page
+
+            page = read_cell_page(self._session.document, start, end, cursor, revision)
+        except Exception as exc:  # noqa: BLE001 - report worker failures to the dialog
+            self.csv_cell_page_ready.emit(token, None, str(exc))
+            return _NO_PUBLISH
+        self.csv_cell_page_ready.emit(token, page, None)
+        return _NO_PUBLISH
+
+    def csv_cancel(self):
+        with self._lock:
+            self._csv_cancel.set()
+
+    def _csv_configure(self, separator, generation, cancellation):
+        if cancellation.is_set():
+            return _NO_PUBLISH
+        if separator == b"auto":
+            separator = detect_separator(self._session.document)
+        if cancellation.is_set():
+            return _NO_PUBLISH
+        self._csv_store = CsvPageStore(self._session, separator)
+        self._csv_generation = generation
+        self.csv_ready.emit(generation, separator)
+        return _NO_PUBLISH
+
+    def _csv_page(self, start, token, cancellation):
+        try:
+            if self._csv_store is None or token[0] != self._csv_generation:
+                return _NO_PUBLISH
+            page = self._csv_store.page(start, cancelled=cancellation.is_set)
+        except Exception as exc:  # noqa: BLE001 - report asynchronous page errors to the model
+            self.csv_page_failed.emit(token, str(exc))
+            return _NO_PUBLISH
+        self.csv_page_ready.emit(token, page)
+        return _NO_PUBLISH
+
+    def _csv_edit(self, row, column, value, revision):
+        try:
+            if self._csv_store is None or self._session.document.revision != revision:
+                raise ValueError("문서가 변경되어 셀 편집을 적용하지 않았습니다.")
+            self._csv_store.replace_cell(row, column, value)
+        except Exception as exc:  # noqa: BLE001 - report asynchronous edit errors to the model
+            self.csv_edit_failed.emit(str(exc))
+            return _NO_PUBLISH
+        self.csv_edited.emit(self._session.document.revision)
+
+    def _set_rows(self, rows):
+        self._rows = max(1, min(200, rows))
+        return False
+
+    def _select(self, anchor, caret, revision):
+        if revision != self._session.document.revision:
+            raise ValueError("문서가 변경되어 선택을 적용하지 않았습니다.")
+        self._session.select(anchor, caret)
+
+    def _save(self, path, control, transaction):
+        try:
+            if transaction is None:
+                warning = self._session.document.save(path, control)
+            else:
+                warning = transaction(self._session.document, path, control)
+        except Exception as exc:
+            self.save_finished.emit(path, str(exc))
+            raise
+        self.save_finished.emit(path, None)
+        if warning:
+            self.cleanup_warning.emit(warning)
+
+    def _save_with_encoding(self, path, target, bom, control, transaction):
+        from .encoded_document import EncodedDocument, promote_utf8_document
+
+        try:
+            document = self._session.document
+            if not isinstance(document, EncodedDocument):
+                document = promote_utf8_document(document, path)
+                self._session.document = document
+                self.format_promoted.emit()
+            warning = transaction(document, path, target, bom, control)
+        except Exception as exc:
+            self.save_finished.emit(path, str(exc))
+            raise
+        self.format_changed.emit(target, bom)
+        self.save_finished.emit(path, None)
+        if warning:
+            self.cleanup_warning.emit(warning)
+
+    def _export(self, path, target, bom, newline, control):
+        try:
+            document = self._session.document
+            revision, prefix = document.read_versioned(0, min(3, document.size))
+            from .encoded_document import EncodedDocument
+
+            source_bom = (not isinstance(document, EncodedDocument) or document.model_may_have_bom) and prefix == b"\xef\xbb\xbf"
+            warning = export_encoded_copy(document, path, target, source_bom=source_bom,
+                                          target_bom=bom, newline=newline,
+                                          cancelled=control.is_cancelled, progress=control.update,
+                                          expected_revision=revision)
+        except Exception as exc:
+            self.export_finished.emit(path, str(exc))
+            raise
+        self.export_finished.emit(path, None)
+        if warning:
+            self.cleanup_warning.emit(warning)
+
+    def _normalize_newlines(self, newline, conversion_control, edit_control):
+        import os
+        import tempfile
+
+        from .encoding import transcode_to_staging
+
+        path = None
+        try:
+            document = self._session.document
+            revision = document.revision
+            fd, path = tempfile.mkstemp(prefix="gavi-newlines-", suffix=".tmp")
+            with os.fdopen(fd, "wb") as output:
+                transcode_to_staging(document, output, "utf-8", "utf-8", newline=newline,
+                                     cancelled=conversion_control.is_cancelled,
+                                     progress=conversion_control.update, expected_revision=revision)
+            if conversion_control.is_cancelled():
+                raise InterruptedError("conversion cancelled")
+            self._session.replace_all_from_file(path, revision, edit_control)
+            self._top = 0
+        except Exception as exc:
+            self.export_finished.emit(None, str(exc))
+            raise
+        finally:
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError as exc:
+                    self.failed.emit(f"임시 파일을 삭제하지 못했습니다: {path}: {exc}")
+        self.export_finished.emit(None, None)
+
+    def _command(self, command, value):
+        session = self._session
+        if session is None:
+            raise RuntimeError("문서를 열지 못했습니다.")
+        if command == "ime_replace":
+            session.ime_replace(*value)
+        elif command == "newline":
+            document = session.document
+            cached = self._newline_cache
+            styles = {"LF": "\n", "CRLF": "\r\n", "CR": "\r"}
+            if cached is not None and cached[0] == document.revision and cached[2] and cached[1] in styles:
+                newline = styles[cached[1]]
+            else:
+                newline = preferred_newline(document, session.selection.bounds[0])
+            session.replace(newline)
+        elif command == "insert" or command == "paste":
+            warning = session.replace(value)
+            if warning:
+                self.cleanup_warning.emit(warning)
+        elif command in ("left", "right", "home", "end"):
+            getattr(session, command)(bool(value))
+        elif command in ("up", "down"):
+            session.vertical(-1 if command == "up" else 1, bool(value))
+        elif command in ("backspace", "delete", "select_all", "undo", "redo"):
+            getattr(session, command)()
+        elif command == "document_home":
+            session.move(0, bool(value))
+        elif command == "document_end":
+            session.move(session.document.size, bool(value))
+        elif command == "goto":
+            session.move(value)
+        elif command in ("copy", "cut"):
+            self.copied.emit(getattr(session, command)())
+        else:
+            raise ValueError("지원하지 않는 편집 명령입니다.")

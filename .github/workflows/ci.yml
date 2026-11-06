@@ -1,0 +1,35 @@
+name: Windows CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    env:
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Python tools
+        run: python -m pip install maturin pytest ruff PySide6
+      - name: Rust tests
+        run: cargo test --manifest-path core/Cargo.toml
+      - name: Rust lints
+        run: cargo clippy --manifest-path core/Cargo.toml --all-targets
+      - name: Build extension
+        run: maturin build --manifest-path core/Cargo.toml --features extension-module --out dist
+      - name: Install extension and desktop
+        shell: pwsh
+        run: |
+          python -m pip install (Get-ChildItem dist/*.whl | Select-Object -First 1 -ExpandProperty FullName)
+          python -m pip install -e desktop
+      - name: Python tests
+        run: python -m pytest desktop/tests

@@ -1,0 +1,12 @@
+.venv/
+.temp/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+target/
+*.pyd
+*.so
+*.egg-info/
+dist/
+build/

@@ -1,0 +1,218 @@
+﻿"""Entry point for the portable application and its packaged smoke test."""
+import sys
+
+# A missing native engine must fail at startup, not select the Python fallback.
+import gavi_core  # require the bundled native engine at startup
+
+
+def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "--packaging-smoke-test":
+        import tempfile
+        import time
+        from pathlib import Path
+
+        from gavi_desktop.app import EditorWindow
+        from gavi_desktop.editing import EditingSession
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QColor, QInputMethodEvent, QTextCharFormat
+        from PySide6.QtWidgets import (
+            QApplication,
+            QFileDialog,
+            QInputDialog,
+            QMessageBox,
+        )
+
+        app = QApplication(sys.argv[:1])
+        document = gavi_core.EditableDocument()
+        document.replace(0, 0, b"old")
+        session = EditingSession(document)
+        session.select_all()
+        large_text = "한글\n" * 150_000
+        session.replace(large_text)
+        session.select_all()
+        if session.copy() != large_text or not session.undo() or document.read(0, 8) != b"old":
+            raise RuntimeError("Packaged large clipboard edit failed")
+        errors = []
+        QMessageBox.warning = lambda *_args: errors.append(_args[2])
+        QMessageBox.question = lambda *_args: QMessageBox.StandardButton.Discard
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sample.csv"
+            path.write_bytes(b"name,value\nold,text\n")
+            window = EditorWindow()
+            window.show()
+            window.open_file(str(path))
+            deadline = time.monotonic() + 10
+
+            def wait_for(predicate):
+                while not predicate() and time.monotonic() < deadline and not errors:
+                    app.processEvents()
+                    time.sleep(0.01)
+                if errors:
+                    raise RuntimeError(f"Packaged editor error: {errors[-1]}")
+                if not predicate():
+                    raise RuntimeError("Packaged editor smoke test timed out")
+
+            try:
+                wait_for(lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+                pane = window.tabs.currentWidget()
+                wait_for(lambda: pane.viewer.top_line == 1)
+                wait_for(lambda: pane._view_newline_label.text() == "줄바꿈 LF")
+                pane.start_csv(b",")
+                wait_for(lambda: pane.csv_model is not None and pane.csv_model.rowCount() == 1)
+                table = pane.csv_model
+                if table.data(table.index(0, 0)) != "old":
+                    raise RuntimeError("Packaged CSV read failed")
+                pane.csv_view.setCurrentIndex(table.index(0, 0))
+                pane.show_csv_cell()
+                dialog = pane._cell_dialog
+                if dialog is None:
+                    raise RuntimeError("Packaged cell detail did not open")
+                wait_for(lambda: dialog.token is None and pane.edit_pending == 0)
+                if dialog.text.toPlainText() != "old":
+                    raise RuntimeError("Packaged cell detail read failed")
+                dialog.close()
+                if not table.setData(table.index(0, 1), 'new,"value"', Qt.ItemDataRole.EditRole):
+                    raise RuntimeError("Packaged CSV edit failed")
+                wait_for(lambda: pane.edit_pending == 0 and pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged save did not start")
+                wait_for(lambda: pane.edit_pending == 0 and not pane.edit_dirty)
+                if path.read_bytes() != b'name,value\nold,"new,""value"""\n':
+                    raise RuntimeError("Packaged CSV save failed")
+                encoded_path = Path(directory) / "utf16.txt"
+                encoded_path.write_bytes(b"\xff\xfe" + "한글".encode("utf-16-le"))
+                window.open_file(str(encoded_path))
+                wait_for(lambda: window.tabs.count() == 2 and window.tabs.currentWidget().first_page)
+                encoded_pane = window.tabs.currentWidget()
+                if not encoded_pane.begin_edit():
+                    raise RuntimeError("Packaged UTF-16 edit did not start")
+                wait_for(lambda: encoded_pane.edit_pending == 0 and encoded_pane.edit_canvas.isEnabled())
+                encoded_pane._edit_command("insert", "앞")
+                wait_for(lambda: encoded_pane.edit_pending == 0 and encoded_pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged UTF-16 save did not start")
+                wait_for(lambda: encoded_pane.edit_pending == 0 and not encoded_pane.edit_dirty)
+                if encoded_path.read_bytes() != b"\xff\xfe" + "앞한글".encode("utf-16-le"):
+                    raise RuntimeError("Packaged UTF-16 save failed")
+                wait_for(lambda: encoded_pane.edit_canvas.top_line == 1 and
+                         "1줄 2열" in encoded_pane.statusBar().currentMessage() and
+                         "줄바꿈 없음" in encoded_pane.statusBar().currentMessage())
+                overwrite_path = Path(directory) / "overwrite.txt"
+                overwrite_path.write_bytes(b"previous")
+                QFileDialog.getSaveFileName = lambda *_args: (str(overwrite_path), "")
+                QMessageBox.question = lambda *_args: (QMessageBox.StandardButton.Yes
+                                                       if _args[1] == "덮어쓰기"
+                                                       else QMessageBox.StandardButton.Discard)
+                encoded_pane._edit_command("insert", "새")
+                wait_for(lambda: encoded_pane.edit_pending == 0 and encoded_pane.edit_dirty)
+                if not window.save_current(True):
+                    raise RuntimeError("Packaged overwrite did not start")
+                wait_for(lambda: encoded_pane.edit_pending == 0 and not encoded_pane.edit_dirty)
+                if overwrite_path.read_bytes() != b"\xff\xfe" + "앞새한글".encode("utf-16-le"):
+                    raise RuntimeError("Packaged overwrite content mismatch")
+                conversion_path = Path(directory) / "convert.txt"
+                conversion_path.write_bytes(b"\xff\xfe" + "가\r\n나".encode("utf-16-le"))
+                window.open_file(str(conversion_path))
+                wait_for(lambda: window.tabs.count() == 3 and window.tabs.currentWidget().first_page)
+                conversion_pane = window.tabs.currentWidget()
+                selections = iter((("UTF-8", True), ("LF", True)))
+                QInputDialog.getItem = lambda *_args: next(selections)
+                QMessageBox.question = lambda *_args: (QMessageBox.StandardButton.Yes
+                                                       if _args[1] == "현재 파일 변환"
+                                                       else QMessageBox.StandardButton.No)
+                if not window.export_current(True):
+                    raise RuntimeError("Packaged conversion did not start")
+                wait_for(lambda: conversion_pane.edit_pending == 0 and conversion_pane.first_page and
+                         conversion_pane.reader.view_encoding == "utf-8")
+                if conversion_path.read_bytes() != "가\n나".encode():
+                    raise RuntimeError("Packaged conversion content mismatch")
+                conversion_pane.begin_edit()
+                wait_for(lambda: conversion_pane.edit_pending == 0 and conversion_pane.edit_canvas.isEnabled())
+                QInputDialog.getItem = lambda *_args: ("CRLF", True)
+                if not window.normalize_current_newlines():
+                    raise RuntimeError("Packaged edit newline conversion did not start")
+                wait_for(lambda: conversion_pane.edit_pending == 0 and conversion_pane.edit_dirty)
+                conversion_pane._edit_command("undo", None)
+                wait_for(lambda: conversion_pane.edit_pending == 0 and not conversion_pane.edit_dirty)
+                conversion_pane._edit_command("redo", None)
+                wait_for(lambda: conversion_pane.edit_pending == 0 and conversion_pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged converted edit save did not start")
+                wait_for(lambda: conversion_pane.edit_pending == 0 and not conversion_pane.edit_dirty)
+                if conversion_path.read_bytes() != "가\r\n나".encode():
+                    raise RuntimeError("Packaged edit newline conversion mismatch")
+                QInputDialog.getItem = lambda *_args: ("CP949", True)
+                QMessageBox.question = lambda *_args: (QMessageBox.StandardButton.Yes
+                                                       if _args[1] == "인코딩 변경 저장"
+                                                       else QMessageBox.StandardButton.Discard)
+                if not window.save_current_with_encoding():
+                    raise RuntimeError("Packaged edit encoding conversion did not start")
+                wait_for(lambda: conversion_pane.edit_pending == 0 and not conversion_pane.edit_saving)
+                if conversion_path.read_bytes() != "가\r\n나".encode("cp949"):
+                    raise RuntimeError("Packaged edit encoding conversion mismatch")
+                conversion_pane._edit_command("undo", None)
+                wait_for(lambda: conversion_pane.edit_pending == 0 and conversion_pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged save after encoding conversion did not start")
+                wait_for(lambda: conversion_pane.edit_pending == 0 and not conversion_pane.edit_dirty)
+                if conversion_path.read_bytes() != "가\n나".encode("cp949"):
+                    raise RuntimeError("Packaged save after encoding conversion mismatch")
+                conversion_pane._edit_command("document_home", False)
+                conversion_pane._edit_command("newline", None)
+                wait_for(lambda: conversion_pane.edit_pending == 0 and conversion_pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged newline save did not start")
+                wait_for(lambda: conversion_pane.edit_pending == 0 and not conversion_pane.edit_dirty)
+                if conversion_path.read_bytes() != "\n가\n나".encode("cp949"):
+                    raise RuntimeError("Packaged newline format mismatch")
+                bom_path = Path(directory) / "bom.txt"
+                bom_path.write_bytes(b"\xef\xbb\xbfhello")
+                window.open_file(str(bom_path))
+                wait_for(lambda: window.tabs.count() == 4 and window.tabs.currentWidget().first_page)
+                bom_pane = window.tabs.currentWidget()
+                bom_pane.begin_edit()
+                wait_for(lambda: bom_pane.edit_pending == 0 and bom_pane.edit_canvas.isEnabled())
+                bom_pane._edit_command("insert", "X")
+                wait_for(lambda: bom_pane.edit_pending == 0 and bom_pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged BOM save did not start")
+                wait_for(lambda: bom_pane.edit_pending == 0 and not bom_pane.edit_dirty)
+                if bom_path.read_bytes() != b"\xef\xbb\xbfXhello":
+                    raise RuntimeError("Packaged BOM edit moved the signature")
+                fmt = QTextCharFormat()
+                fmt.setForeground(QColor("red"))
+                fmt.setFontUnderline(True)
+                attributes = [QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.TextFormat, 0, 1, fmt),
+                              QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.Cursor, 1, 1)]
+                QApplication.sendEvent(bom_pane.edit_canvas, QInputMethodEvent("a", attributes))
+                composition = bom_pane.edit_canvas._composition_layout()
+                if composition is None or composition[1].text() != "Xahello" or not composition[1].formats():
+                    raise RuntimeError("Packaged IME preedit layout mismatch")
+                ime = QInputMethodEvent()
+                ime.setCommitString("Z", -1, 1)
+                QApplication.sendEvent(bom_pane.edit_canvas, ime)
+                wait_for(lambda: bom_pane.edit_pending == 0 and bom_pane.edit_dirty)
+                if not window.save_current():
+                    raise RuntimeError("Packaged IME replacement save did not start")
+                wait_for(lambda: bom_pane.edit_pending == 0 and not bom_pane.edit_dirty)
+                if bom_path.read_bytes() != b"\xef\xbb\xbfZhello":
+                    raise RuntimeError("Packaged IME replacement mismatch")
+            finally:
+                window.close()
+                window._registration_pool.shutdown(wait=True)
+                for pane in window._retired:
+                    pane.pool.shutdown(wait=True)
+                    if pane.edit_controller is not None:
+                        pane.edit_controller.wait()
+                        pane.edit_controller._session = None
+                    pane.reader = None
+        app.quit()
+        return 0
+
+    from gavi_desktop.app import main as app_main
+
+    return app_main()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

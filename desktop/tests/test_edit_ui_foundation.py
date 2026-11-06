@@ -1,0 +1,208 @@
+import os
+import threading
+import time
+
+import pytest
+from gavi_desktop.edit_canvas import EditCanvas
+from gavi_desktop.edit_controller import EditController
+from gavi_desktop.edit_page import read_edit_page
+from gavi_desktop.editing import Selection
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QColor, QInputMethodEvent, QTextCharFormat
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+from test_editing import MemoryDocument
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+def wait_for(app, condition):
+    deadline = time.monotonic() + 5
+    while not condition() and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    assert condition()
+
+
+def test_canvas_dispatches_input_and_maps_mouse_to_byte_boundaries():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    canvas.resize(500, 200)
+    canvas.show()
+    canvas.setFocus()
+    canvas.show_edit_page(read_edit_page(MemoryDocument("가😀z".encode()), 0, 3), Selection(0, 0))
+    commands = []
+    selections = []
+    canvas.command.connect(lambda *args: commands.append(args))
+    canvas.selection_requested.connect(lambda *args: selections.append(args))
+    QTest.keyClicks(canvas, "ab")
+    QTest.keyClick(canvas, Qt.Key.Key_Left, Qt.KeyboardModifier.ShiftModifier)
+    QTest.keyClick(canvas, Qt.Key.Key_Tab)
+    ime = QInputMethodEvent()
+    ime.setCommitString("한")
+    QApplication.sendEvent(canvas, ime)
+    width = canvas.fontMetrics().horizontalAdvance("가😀")
+    QTest.mouseClick(canvas.viewport(), Qt.MouseButton.LeftButton, pos=QPoint(canvas.text_origin() + width, 3))
+    app.processEvents()
+    assert commands == [("insert", "a"), ("insert", "b"), ("left", True), ("insert", "\t"), ("insert", "한")]
+    assert selections[-1] == (7, 7, 0)
+    canvas.close()
+
+
+def test_line_labels_keep_long_line_fragments_on_same_logical_line():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    data = b"x" * 9000 + b"\r\nnext\n"
+    canvas.show_edit_page(read_edit_page(MemoryDocument(data), 0, 8), Selection(0, 0))
+    canvas.set_top_line(12)
+    assert canvas.visible_line_labels()[:5] == ("12", "", "", "13", "14")
+    app.processEvents()
+    canvas.close()
+
+
+def test_canvas_reports_utf16_surrounding_text_and_dispatches_ime_replacement():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    canvas.show_edit_page(read_edit_page(MemoryDocument("가😀나".encode()), 0, 3), Selection(3, 7))
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImSurroundingText) == "가😀나"
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorPosition) == 3
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImAnchorPosition) == 1
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCurrentSelection) == "😀"
+    commands = []
+    canvas.command.connect(lambda *args: commands.append(args))
+    event = QInputMethodEvent()
+    event.setCommitString("X", -2, 2)
+    QApplication.sendEvent(canvas, event)
+    assert commands == [("ime_replace", ("X", -2, 2, 0, 3, 7))]
+    app.processEvents()
+    canvas.close()
+
+
+def test_preedit_layout_honors_selection_format_and_utf16_cursor_without_editing():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    canvas.resize(500, 200)
+    canvas.show()
+    canvas.setFocus()
+    canvas.show_edit_page(read_edit_page(MemoryDocument(b"abcd"), 0, 3), Selection(1, 3))
+    commands = []
+    canvas.command.connect(lambda *args: commands.append(args))
+    char_format = QTextCharFormat()
+    char_format.setForeground(QColor("red"))
+    char_format.setBackground(QColor("yellow"))
+    char_format.setFontUnderline(True)
+    attributes = [
+        QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.TextFormat, 0, 3, char_format),
+        QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.Cursor, 2, 1, QColor("blue")),
+    ]
+    QApplication.sendEvent(canvas, QInputMethodEvent("😀한", attributes))
+    composition = canvas._composition_layout()
+    assert composition is not None
+    assert composition[1].text() == "a😀한d"
+    applied = composition[1].formats()
+    assert len(applied) == 1 and (applied[0].start, applied[0].length) == (1, 3)
+    assert applied[0].format.foreground().color() == QColor("red")
+    assert applied[0].format.background().color() == QColor("yellow")
+    assert applied[0].format.fontUnderline()
+    assert canvas._preedit_cursor == (2, True, QColor("blue"))
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorRectangle) == composition[2]
+    assert not commands
+    hidden = [QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.Cursor, 0, 0)]
+    QApplication.sendEvent(canvas, QInputMethodEvent("한", hidden))
+    assert canvas._composition_layout()[3] is False
+    QApplication.sendEvent(canvas, QInputMethodEvent("", []))
+    assert canvas._composition_layout() is None
+    assert not commands
+    canvas.close()
+    app.processEvents()
+
+
+def test_controller_serializes_rapid_input_and_rejects_stale_selection():
+    core = pytest.importorskip("gavi_core")
+    if not hasattr(core, "EditableDocument"):
+        pytest.skip("editable native extension not built")
+    app = QApplication.instance() or QApplication([])
+    controller = EditController(core.EditableDocument)
+    updates = []
+    errors = []
+    controller.updated.connect(lambda *args: updates.append(args))
+    controller.failed.connect(errors.append)
+    controller.start()
+    wait_for(app, lambda: bool(updates))
+    revision = updates[-1][0].revision
+    for character in "abc":
+        controller.command("insert", character)
+    wait_for(app, lambda: len(updates) >= 4 and controller.idle())
+    assert updates[-1][0].lines[0].text == "abc"
+    assert updates[-1][1] == Selection(3, 3)
+    controller.select(0, 0, revision)
+    wait_for(app, lambda: bool(errors))
+    assert "변경" in errors[-1]
+    controller.command("undo")
+    wait_for(app, lambda: updates[-1][0].lines[0].text == "ab")
+    controller.close()
+
+
+def test_edit_seek_cancels_inflight_search(monkeypatch):
+    core = pytest.importorskip("gavi_core")
+    app = QApplication.instance() or QApplication([])
+    entered = threading.Event()
+    cancelled = threading.Event()
+
+    def slow_search(_document, _text, _start, is_cancelled):
+        entered.set()
+        deadline = time.monotonic() + 5
+        while not is_cancelled() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if is_cancelled():
+            cancelled.set()
+            raise InterruptedError()
+        raise TimeoutError("search was not cancelled")
+
+    monkeypatch.setattr("gavi_desktop.search.find_utf8", slow_search)
+    controller = EditController(core.EditableDocument)
+    errors = []
+    controller.failed.connect(errors.append)
+    controller.start()
+    try:
+        wait_for(app, controller.idle)
+        assert controller.search("test")
+        assert entered.wait(5)
+        assert controller.seek(0)
+        wait_for(app, lambda: cancelled.is_set() and controller.idle())
+        assert not errors
+    finally:
+        controller.close()
+        controller.wait()
+
+
+def test_edit_input_cancels_stale_background_position(monkeypatch):
+    core = pytest.importorskip("gavi_core")
+    app = QApplication.instance() or QApplication([])
+    entered = threading.Event()
+    cancelled = threading.Event()
+    controller = EditController(core.EditableDocument)
+
+    def slow_position(_document, _revision, _caret, is_cancelled):
+        entered.set()
+        deadline = time.monotonic() + 5
+        while not is_cancelled() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        if is_cancelled():
+            cancelled.set()
+            raise InterruptedError()
+        raise TimeoutError("position calculation was not cancelled")
+
+    monkeypatch.setattr(controller._position_index, "locate", slow_position)
+    updates = []
+    controller.updated.connect(lambda *args: updates.append(args))
+    controller.start()
+    try:
+        wait_for(app, lambda: bool(updates))
+        controller.locate(updates[-1][0].revision, 0, 0)
+        assert entered.wait(5)
+        assert controller.command("insert", "x")
+        wait_for(app, lambda: cancelled.is_set() and updates[-1][0].lines[0].text == "x")
+    finally:
+        controller.close()
+        controller.wait()

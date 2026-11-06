@@ -1,0 +1,812 @@
+use pyo3::exceptions::{PyOSError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict};
+use std::fs::{File, Metadata};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::SystemTime;
+
+pub mod edit_document;
+mod file_identity;
+pub mod piece_tree;
+
+const MAX_READ: usize = 1024 * 1024;
+const INDEX_CHUNK: usize = 64 * 1024;
+const INDEX_STRIDE: u64 = 1024;
+
+#[derive(Clone)]
+struct Fingerprint {
+    size: u64,
+    modified: Option<SystemTime>,
+}
+impl Fingerprint {
+    fn from_metadata(meta: &Metadata) -> Self {
+        Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+    fn matches(&self, meta: &Metadata) -> bool {
+        self.size == meta.len() && self.modified == meta.modified().ok()
+    }
+}
+
+struct IndexState {
+    checkpoints: Vec<(u64, u64)>, // zero-based line number and byte offset
+    scanned: u64,
+    lines: u64,
+    running: bool,
+    complete: bool,
+    cancelled: bool,
+    error: Option<String>,
+}
+impl Default for IndexState {
+    fn default() -> Self {
+        Self {
+            checkpoints: vec![(0, 0)],
+            scanned: 0,
+            lines: 1,
+            running: false,
+            complete: false,
+            cancelled: false,
+            error: None,
+        }
+    }
+}
+
+struct Reader {
+    path: PathBuf,
+    file: Mutex<File>,
+    fingerprint: Fingerprint,
+    index: Mutex<IndexState>,
+    cancel: AtomicBool,
+}
+impl Reader {
+    fn unchanged(&self) -> io::Result<bool> {
+        let path_meta = match std::fs::metadata(&self.path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("file lock poisoned"))?;
+        Ok(self.fingerprint.matches(&path_meta) && self.fingerprint.matches(&file.metadata()?))
+    }
+    fn read_at(&self, offset: u64, length: usize) -> io::Result<Vec<u8>> {
+        let mut file = self
+            .file
+            .lock()
+            .map_err(|_| io::Error::other("file lock poisoned"))?;
+        file.seek(SeekFrom::Start(offset))?;
+        let mut buf = vec![0; length];
+        let mut used = 0;
+        while used < length {
+            match file.read(&mut buf[used..]) {
+                Ok(0) => break,
+                Ok(n) => used += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        buf.truncate(used);
+        Ok(buf)
+    }
+}
+
+// Calls emit once per logical newline, including CRLF spanning chunks.
+#[derive(Default)]
+struct Newlines {
+    pending_cr: Option<u64>,
+}
+impl Newlines {
+    fn feed(&mut self, bytes: &[u8], start: u64, mut emit: impl FnMut(u64)) {
+        for (i, &byte) in bytes.iter().enumerate() {
+            let pos = start + i as u64;
+            if let Some(cr) = self.pending_cr.take() {
+                if byte == b'\n' {
+                    emit(pos + 1);
+                    continue;
+                }
+                emit(cr + 1);
+            }
+            match byte {
+                b'\r' => self.pending_cr = Some(pos),
+                b'\n' => emit(pos + 1),
+                _ => {}
+            }
+        }
+    }
+    fn finish(&mut self, mut emit: impl FnMut(u64)) {
+        if let Some(cr) = self.pending_cr.take() {
+            emit(cr + 1);
+        }
+    }
+}
+
+fn window_endings(bytes: &[u8]) -> Vec<usize> {
+    let mut scanner = Newlines::default();
+    let mut offsets = Vec::new();
+    scanner.feed(bytes, 0, |end| offsets.push(end as usize));
+    scanner.finish(|end| offsets.push(end as usize));
+    offsets
+}
+
+fn run_index(reader: Arc<Reader>) -> io::Result<()> {
+    // The indexer needs an independent file position and lock from UI reads.
+    let mut file = File::open(&reader.path)?;
+    if !reader.fingerprint.matches(&file.metadata()?) || !reader.unchanged()? {
+        return Err(io::Error::other("file changed during indexing"));
+    }
+    let mut scanner = Newlines::default();
+    let mut pos = 0u64;
+    let mut lines = 1u64;
+    let mut bytes = vec![0; INDEX_CHUNK];
+    while pos < reader.fingerprint.size {
+        if reader.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let count = (reader.fingerprint.size - pos).min(INDEX_CHUNK as u64) as usize;
+        file.read_exact(&mut bytes[..count]).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "file changed during indexing")
+            } else {
+                error
+            }
+        })?;
+        let mut checkpoints = Vec::new();
+        scanner.feed(&bytes[..count], pos, |offset| {
+            lines += 1;
+            if (lines - 1) % INDEX_STRIDE == 0 {
+                checkpoints.push((lines - 1, offset));
+            }
+        });
+        pos += count as u64;
+        let mut state = reader
+            .index
+            .lock()
+            .map_err(|_| io::Error::other("index lock poisoned"))?;
+        state.checkpoints.extend(checkpoints);
+        state.scanned = pos;
+        state.lines = lines;
+    }
+    if reader.cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let mut last = None;
+    scanner.finish(|offset| {
+        lines += 1;
+        if (lines - 1) % INDEX_STRIDE == 0 {
+            last = Some((lines - 1, offset));
+        }
+    });
+    if !reader.fingerprint.matches(&file.metadata()?) || !reader.unchanged()? {
+        return Err(io::Error::other("file changed during indexing"));
+    }
+    let mut state = reader
+        .index
+        .lock()
+        .map_err(|_| io::Error::other("index lock poisoned"))?;
+    if let Some(point) = last {
+        state.checkpoints.push(point);
+    }
+    state.lines = lines;
+    state.complete = true;
+    Ok(())
+}
+
+#[pyclass]
+struct FileReader {
+    inner: Arc<Reader>,
+}
+#[pymethods]
+impl FileReader {
+    #[new]
+    fn new(path: PathBuf) -> PyResult<Self> {
+        let path = std::fs::canonicalize(path)?;
+        let file = File::open(&path)?;
+        let fingerprint = Fingerprint::from_metadata(&file.metadata()?);
+        Ok(Self {
+            inner: Arc::new(Reader {
+                path,
+                file: Mutex::new(file),
+                fingerprint,
+                index: Mutex::new(IndexState::default()),
+                cancel: AtomicBool::new(false),
+            }),
+        })
+    }
+    #[getter]
+    fn size(&self) -> u64 {
+        self.inner.fingerprint.size
+    }
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        offset: u64,
+        length: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        if length > MAX_READ {
+            return Err(PyValueError::new_err("read length must not exceed 1 MiB"));
+        }
+        let bytes = py.allow_threads(|| self.inner.read_at(offset, length))?;
+        Ok(PyBytes::new_bound(py, &bytes))
+    }
+    // Offsets are exclusive byte positions relative to the returned window.
+    // CRLF is one newline only when both bytes occur in this window; callers
+    // joining windows must reconcile a CRLF that spans their boundary.
+    fn read_window<'py>(
+        &self,
+        py: Python<'py>,
+        offset: u64,
+        length: usize,
+    ) -> PyResult<(Bound<'py, PyBytes>, Vec<usize>)> {
+        if length > MAX_READ {
+            return Err(PyValueError::new_err("read length must not exceed 1 MiB"));
+        }
+        let (bytes, offsets) = py.allow_threads(|| -> io::Result<_> {
+            let bytes = self.inner.read_at(offset, length)?;
+            let offsets = window_endings(&bytes);
+            Ok((bytes, offsets))
+        })?;
+        Ok((PyBytes::new_bound(py, &bytes), offsets))
+    }
+    fn check_unchanged(&self, py: Python<'_>) -> PyResult<bool> {
+        Ok(py.allow_threads(|| self.inner.unchanged())?)
+    }
+    fn start_indexing(&self) -> PyResult<bool> {
+        let mut state = self
+            .inner
+            .index
+            .lock()
+            .map_err(|_| PyOSError::new_err("index lock poisoned"))?;
+        if state.running {
+            return Ok(false);
+        }
+        *state = IndexState::default();
+        state.running = true;
+        self.inner.cancel.store(false, Ordering::Relaxed);
+        let reader = Arc::clone(&self.inner);
+        let spawned = thread::Builder::new()
+            .name("gavi-index".into())
+            .spawn(move || {
+                let result = run_index(Arc::clone(&reader));
+                if let Ok(mut state) = reader.index.lock() {
+                    state.running = false;
+                    state.cancelled = reader.cancel.load(Ordering::Relaxed) && !state.complete;
+                    if let Err(error) = result {
+                        state.error = Some(error.to_string());
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            state.running = false;
+            return Err(PyOSError::new_err(error.to_string()));
+        }
+        Ok(true)
+    }
+    fn cancel_indexing(&self) {
+        self.inner.cancel.store(true, Ordering::Relaxed);
+    }
+    fn index_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let state = self
+            .inner
+            .index
+            .lock()
+            .map_err(|_| PyOSError::new_err("index lock poisoned"))?;
+        let result = PyDict::new_bound(py);
+        result.set_item("scanned_bytes", state.scanned)?;
+        result.set_item("lines", state.lines)?;
+        result.set_item("running", state.running)?;
+        result.set_item("complete", state.complete)?;
+        result.set_item("cancelled", state.cancelled)?;
+        result.set_item("error", &state.error)?;
+        Ok(result)
+    }
+
+    // Only expose checkpoints inside the indexed prefix; consumers can scan
+    // forward from this point without waiting for the rest of the file.
+    fn line_checkpoint(&self, offset: u64) -> PyResult<Option<(u64, u64)>> {
+        if offset > self.inner.fingerprint.size {
+            return Err(PyValueError::new_err("offset exceeds file size"));
+        }
+        let state = self
+            .inner
+            .index
+            .lock()
+            .map_err(|_| PyOSError::new_err("index lock poisoned"))?;
+        if offset > state.scanned {
+            return Ok(None);
+        }
+        let i = state
+            .checkpoints
+            .partition_point(|&(_, position)| position <= offset)
+            - 1;
+        Ok(Some(state.checkpoints[i]))
+    }
+    // Returns None when the requested line has not been indexed or does not exist.
+    fn line_offset(&self, py: Python<'_>, line: u64) -> PyResult<Option<u64>> {
+        let (base_line, base_offset, scanned, known_lines) = {
+            let state = self
+                .inner
+                .index
+                .lock()
+                .map_err(|_| PyOSError::new_err("index lock poisoned"))?;
+            if line >= state.lines {
+                return Ok(None);
+            }
+            let i = state.checkpoints.partition_point(|&(n, _)| n <= line) - 1;
+            let (n, offset) = state.checkpoints[i];
+            (n, offset, state.scanned, state.lines)
+        };
+        if line == base_line {
+            return Ok(Some(base_offset));
+        }
+        let reader = Arc::clone(&self.inner);
+        py.allow_threads(move || -> PyResult<Option<u64>> {
+            let mut scanner = Newlines::default();
+            let mut current = base_line;
+            let mut pos = base_offset;
+            while pos < scanned {
+                let count = (scanned - pos).min(INDEX_CHUNK as u64) as usize;
+                let bytes = reader.read_at(pos, count)?;
+                if bytes.is_empty() {
+                    return Err(PyOSError::new_err("file changed during lookup"));
+                }
+                let mut found = None;
+                scanner.feed(&bytes, pos, |offset| {
+                    current += 1;
+                    if current == line {
+                        found = Some(offset);
+                    }
+                });
+                if found.is_some() {
+                    return Ok(found);
+                }
+                pos += bytes.len() as u64;
+            }
+            if scanned == reader.fingerprint.size && line < known_lines {
+                let mut found = None;
+                scanner.finish(|offset| {
+                    current += 1;
+                    if current == line {
+                        found = Some(offset);
+                    }
+                });
+                return Ok(found);
+            }
+            Ok(None)
+        })
+    }
+}
+
+#[pyclass]
+struct SaveControl {
+    state: Arc<SaveState>,
+}
+
+struct SaveState {
+    cancelled: AtomicBool,
+    done: AtomicU64,
+    total: AtomicU64,
+}
+
+#[pymethods]
+impl SaveControl {
+    #[new]
+    fn new() -> Self {
+        Self {
+            state: Arc::new(SaveState {
+                cancelled: AtomicBool::new(false),
+                done: AtomicU64::new(0),
+                total: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    #[getter]
+    fn done(&self) -> u64 {
+        self.state.done.load(Ordering::Relaxed)
+    }
+
+    #[getter]
+    fn total(&self) -> u64 {
+        self.state.total.load(Ordering::Relaxed)
+    }
+}
+
+#[pyclass]
+struct EditableDocument {
+    inner: Mutex<edit_document::EditDocument>,
+}
+
+#[pyclass]
+struct OverwriteTarget {
+    inner: edit_document::OverwriteTarget,
+}
+
+#[pymethods]
+impl OverwriteTarget {
+    #[new]
+    fn new(path: PathBuf) -> PyResult<Self> {
+        Ok(Self {
+            inner: edit_document::OverwriteTarget::capture(&path)?,
+        })
+    }
+
+    fn check(&self, path: PathBuf) -> PyResult<()> {
+        Ok(self.inner.check(&path)?)
+    }
+}
+
+#[pymethods]
+impl EditableDocument {
+    #[new]
+    #[pyo3(signature = (path=None))]
+    fn new(path: Option<PathBuf>) -> PyResult<Self> {
+        Ok(Self {
+            inner: Mutex::new(edit_document::EditDocument::open(path.as_deref())?),
+        })
+    }
+
+    #[getter]
+    fn size(&self) -> PyResult<u64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+            .len())
+    }
+
+    #[getter]
+    fn modified(&self) -> PyResult<bool> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+            .modified())
+    }
+
+    #[getter]
+    fn revision(&self) -> PyResult<u64> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+            .revision())
+    }
+
+    fn check_unchanged(&self, py: Python<'_>) -> PyResult<bool> {
+        py.allow_threads(|| -> PyResult<bool> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .unchanged()?)
+        })
+    }
+
+    fn read<'py>(
+        &self,
+        py: Python<'py>,
+        offset: u64,
+        length: usize,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = py.allow_threads(|| -> PyResult<Vec<u8>> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .read(offset, length)?)
+        })?;
+        Ok(PyBytes::new_bound(py, &bytes))
+    }
+
+    fn read_versioned<'py>(
+        &self,
+        py: Python<'py>,
+        offset: u64,
+        length: usize,
+    ) -> PyResult<(u64, Bound<'py, PyBytes>)> {
+        let (revision, bytes) = py.allow_threads(|| -> PyResult<(u64, Vec<u8>)> {
+            let mut document = self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?;
+            let bytes = document.read(offset, length)?;
+            Ok((document.revision(), bytes))
+        })?;
+        Ok((revision, PyBytes::new_bound(py, &bytes)))
+    }
+
+    fn replace(
+        &self,
+        py: Python<'_>,
+        offset: u64,
+        length: u64,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<()> {
+        let bytes = data.as_bytes();
+        py.allow_threads(|| -> PyResult<()> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .replace(offset, length, bytes)?)
+        })
+    }
+
+    fn replace_if_revision(
+        &self,
+        py: Python<'_>,
+        expected: u64,
+        offset: u64,
+        length: u64,
+        data: &Bound<'_, PyBytes>,
+    ) -> PyResult<u64> {
+        let bytes = data.as_bytes();
+        py.allow_threads(|| -> PyResult<u64> {
+            let mut document = self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?;
+            if document.revision() != expected {
+                return Err(PyValueError::new_err("document revision changed"));
+            }
+            document.replace(offset, length, bytes)?;
+            Ok(document.revision())
+        })
+    }
+
+    #[pyo3(signature = (path, expected_revision, control=None))]
+    fn replace_all_from_file(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        expected_revision: u64,
+        control: Option<PyRef<'_, SaveControl>>,
+    ) -> PyResult<()> {
+        let state = control.map(|control| Arc::clone(&control.state));
+        py.allow_threads(|| -> PyResult<()> {
+            self.inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .replace_all_from_file(&path, expected_revision, |done, total| {
+                    if let Some(state) = &state {
+                        state.total.store(total, Ordering::Relaxed);
+                        state.done.store(done, Ordering::Relaxed);
+                        !state.cancelled.load(Ordering::Relaxed)
+                    } else {
+                        true
+                    }
+                })?;
+            Ok(())
+        })
+    }
+
+    #[pyo3(signature = (offset, length, path, expected_revision, control=None))]
+    fn replace_range_from_file(
+        &self,
+        py: Python<'_>,
+        offset: u64,
+        length: u64,
+        path: PathBuf,
+        expected_revision: u64,
+        control: Option<PyRef<'_, SaveControl>>,
+    ) -> PyResult<()> {
+        let state = control.map(|control| Arc::clone(&control.state));
+        py.allow_threads(|| -> PyResult<()> {
+            self.inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .replace_range_from_file(
+                    offset,
+                    length,
+                    &path,
+                    expected_revision,
+                    |done, total| {
+                        if let Some(state) = &state {
+                            state.total.store(total, Ordering::Relaxed);
+                            state.done.store(done, Ordering::Relaxed);
+                            !state.cancelled.load(Ordering::Relaxed)
+                        } else {
+                            true
+                        }
+                    },
+                )?;
+            Ok(())
+        })
+    }
+
+    fn undo(&self, py: Python<'_>) -> PyResult<bool> {
+        py.allow_threads(|| -> PyResult<bool> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .undo()?)
+        })
+    }
+
+    fn redo(&self, py: Python<'_>) -> PyResult<bool> {
+        py.allow_threads(|| -> PyResult<bool> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .redo()?)
+        })
+    }
+
+    fn mark_saved_revision(&self, py: Python<'_>, revision: u64) -> PyResult<()> {
+        py.allow_threads(|| -> PyResult<()> {
+            self.inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .mark_saved_revision(revision)?;
+            Ok(())
+        })
+    }
+
+    fn detach_for_external_tracking(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        revision: u64,
+    ) -> PyResult<()> {
+        py.allow_threads(|| -> PyResult<()> {
+            self.inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .detach_for_external_tracking(&path, revision)?;
+            Ok(())
+        })
+    }
+
+    #[pyo3(signature = (path, control=None, require_utf8=false, overwrite=None))]
+    fn save(
+        &self,
+        py: Python<'_>,
+        path: PathBuf,
+        control: Option<PyRef<'_, SaveControl>>,
+        require_utf8: bool,
+        overwrite: Option<PyRef<'_, OverwriteTarget>>,
+    ) -> PyResult<Option<String>> {
+        let state = control.map(|control| Arc::clone(&control.state));
+        let target = overwrite.map(|target| target.inner.clone());
+        py.allow_threads(|| -> PyResult<Option<String>> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .save_with_target(&path, require_utf8, target.as_ref(), |done, total| {
+                    if let Some(state) = &state {
+                        state.total.store(total, Ordering::Relaxed);
+                        state.done.store(done, Ordering::Relaxed);
+                        !state.cancelled.load(Ordering::Relaxed)
+                    } else {
+                        true
+                    }
+                })?)
+        })
+    }
+}
+
+#[pymodule]
+fn gavi_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<FileReader>()?;
+    module.add_class::<EditableDocument>()?;
+    module.add_class::<SaveControl>()?;
+    module.add_class::<OverwriteTarget>()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    #[test]
+    fn mixed_endings_across_chunk_boundaries() {
+        let mut scanner = Newlines::default();
+        let mut offsets = Vec::new();
+        scanner.feed(b"a\r", 0, |x| offsets.push(x));
+        scanner.feed(b"\nb\rc\n\r", 2, |x| offsets.push(x));
+        scanner.finish(|x| offsets.push(x));
+        assert_eq!(offsets, vec![3, 5, 7, 8]);
+    }
+    #[test]
+    fn empty_and_no_newlines() {
+        let mut scanner = Newlines::default();
+        let mut offsets = Vec::new();
+        scanner.feed(b"", 0, |x| offsets.push(x));
+        scanner.feed(b"hello", 0, |x| offsets.push(x));
+        scanner.finish(|x| offsets.push(x));
+        assert!(offsets.is_empty());
+    }
+    #[test]
+    fn window_endings_are_relative_and_boundary_local() {
+        assert_eq!(window_endings(b""), Vec::<usize>::new());
+        assert_eq!(window_endings(b"a\r\nb\rc\n\r"), vec![3, 5, 7, 8]);
+        assert_eq!(window_endings(b"a\r"), vec![2]);
+        assert_eq!(window_endings(b"\nb"), vec![1]);
+    }
+    #[test]
+    fn indexing_and_cancellation_use_bounded_reads() {
+        let path = std::env::temp_dir().join(format!(
+            "gavi-core-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut output = File::create(&path).unwrap();
+        // CRLF straddles the index chunk boundary.
+        output.write_all(&vec![b'x'; INDEX_CHUNK - 1]).unwrap();
+        output.write_all(b"\r\ny\rz\n").unwrap();
+        drop(output);
+        let file = File::open(&path).unwrap();
+        let fingerprint = Fingerprint::from_metadata(&file.metadata().unwrap());
+        let reader = Arc::new(Reader {
+            path: path.clone(),
+            file: Mutex::new(file),
+            fingerprint,
+            index: Mutex::new(IndexState::default()),
+            cancel: AtomicBool::new(false),
+        });
+        assert_eq!(
+            reader.read_at((INDEX_CHUNK - 1) as u64, 3).unwrap(),
+            b"\r\ny"
+        );
+        run_index(Arc::clone(&reader)).unwrap();
+        {
+            let state = reader.index.lock().unwrap();
+            assert!(state.complete);
+            assert_eq!(state.lines, 4);
+            assert_eq!(state.scanned, (INDEX_CHUNK + 5) as u64);
+        }
+        *reader.index.lock().unwrap() = IndexState::default();
+        reader.cancel.store(true, Ordering::Relaxed);
+        run_index(Arc::clone(&reader)).unwrap();
+        assert_eq!(reader.index.lock().unwrap().scanned, 0);
+        assert!(reader.unchanged().unwrap());
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn indexing_empty_and_changed_file() {
+        let path = std::env::temp_dir().join(format!(
+            "gavi-core-empty-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        File::create(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        let fingerprint = Fingerprint::from_metadata(&file.metadata().unwrap());
+        let reader = Arc::new(Reader {
+            path: path.clone(),
+            file: Mutex::new(file),
+            fingerprint,
+            index: Mutex::new(IndexState::default()),
+            cancel: AtomicBool::new(false),
+        });
+        run_index(Arc::clone(&reader)).unwrap();
+        assert!(reader.index.lock().unwrap().complete);
+        assert!(reader.read_at(0, 10).unwrap().is_empty());
+        File::create(&path).unwrap().write_all(b"changed").unwrap();
+        assert!(run_index(Arc::clone(&reader)).is_err());
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+}

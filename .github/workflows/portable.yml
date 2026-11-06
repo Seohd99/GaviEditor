@@ -1,0 +1,28 @@
+﻿name: Windows portable package
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: 'x64'
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build dependencies
+        run: python -m pip install maturin PyInstaller PySide6
+      - name: Build and smoke-test portable application
+        shell: pwsh
+        run: ./scripts/build-portable.ps1 -Python python
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gaviEditor-windows-x64-portable
+          path: dist/gaviEditor/
+          if-no-files-found: error
