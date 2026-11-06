@@ -302,7 +302,27 @@ def test_failed_export_preserves_source_and_existing_destination(tmp_path, monke
     original = b"valid\xe2\x82" if failure == "decode" else b"valid data"
     source.write_bytes(original)
     destination.write_bytes(b"existing destination")
-    reader = ShortReader(original) if failure == "short_read" else Reader(original)
+    class FileReader:
+        revision = 0
+
+        def __init__(self, path):
+            self.path = path
+            self.read_count = 0
+
+        @property
+        def size(self):
+            return self.path.stat().st_size
+
+        def read(self, offset, length):
+            self.read_count += 1
+            with self.path.open("rb") as file:
+                file.seek(offset)
+                return file.read(length - 1 if failure == "short_read" else length)
+
+        def check_unchanged(self):
+            return True
+
+    reader = FileReader(source)
 
     if failure == "write":
         def fail_write(writer, data):
@@ -314,6 +334,7 @@ def test_failed_export_preserves_source_and_existing_destination(tmp_path, monke
 
     with pytest.raises(UnicodeDecodeError if failure == "decode" else OSError):
         export_encoded_copy(reader, destination, "utf-8")
+    assert reader.read_count > 0
     assert source.read_bytes() == original
     assert destination.read_bytes() == b"existing destination"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["destination.txt", "source.txt"]
