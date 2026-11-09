@@ -211,6 +211,80 @@ def test_promoted_utf8_encoding_save_preserves_history_and_bom_semantics(tmp_pat
         document.close()
 
 
+@pytest.mark.parametrize("bom", [False, True])
+def test_promoted_utf8_preserves_inserted_leading_zw_no_break_space(tmp_path, bom):
+    from gavi_desktop.encoded_document import promote_utf8_document
+
+    path = tmp_path / "bom-content.txt"
+    prefix = codecs.BOM_UTF8 if bom else b""
+    path.write_bytes(prefix + b"hello")
+    native = core.EditableDocument(path)
+    native.replace(len(prefix), 0, "\ufeff".encode())
+    document = promote_utf8_document(native, path)
+    try:
+        document.save_as_encoding(path, ExportProgress(), "utf-16-le", False)
+        assert path.read_bytes().decode("utf-16-le") == "\ufeffhello"
+        assert document.undo()
+        document.save(path, ExportProgress())
+        assert path.read_bytes().decode("utf-16-le") == "hello"
+        assert document.redo()
+        document.save(path, ExportProgress())
+        assert path.read_bytes().decode("utf-16-le") == "\ufeffhello"
+    finally:
+        document.close()
+
+
+@pytest.mark.parametrize("bom", [False, True])
+@pytest.mark.parametrize("promoted", [False, True])
+def test_export_preserves_inserted_leading_zw_no_break_space(tmp_path, bom, promoted):
+    from gavi_desktop.edit_controller import EditController
+    from gavi_desktop.editing import EditingSession
+    from gavi_desktop.encoded_document import promote_utf8_document
+
+    path = tmp_path / "source.txt"
+    prefix = codecs.BOM_UTF8 if bom else b""
+    path.write_bytes(prefix + b"hello")
+    native = core.EditableDocument(path)
+    native.replace(len(prefix), 0, "\ufeff".encode())
+    document = promote_utf8_document(native, path) if promoted else native
+    controller = EditController(core.EditableDocument)
+    controller._session = EditingSession(document, start_offset=len(prefix))
+    controller._position_index.skip_bom = bom
+    try:
+        target = tmp_path / "export.txt"
+        controller._export(target, "utf-16-be", False, None, ExportProgress())
+        assert target.read_bytes().decode("utf-16-be") == "\ufeffhello"
+        assert document.undo()
+        target = tmp_path / "export-undo.txt"
+        controller._export(target, "utf-16-be", False, None, ExportProgress())
+        assert target.read_bytes().decode("utf-16-be") == "hello"
+    finally:
+        controller.close()
+        controller.wait()
+
+
+def test_conversion_after_native_utf8_save_keeps_leading_content_character(tmp_path):
+    from gavi_desktop.edit_controller import EditController
+    from gavi_desktop.editing import EditingSession
+
+    path = tmp_path / "source.txt"
+    path.write_bytes(b"hello")
+    native = core.EditableDocument(path)
+    native.replace(0, 0, "\ufeff".encode())
+    native.save(path, core.SaveControl())
+    controller = EditController(core.EditableDocument)
+    controller._session = EditingSession(native)
+    controller._position_index.skip_bom = False
+    try:
+        controller._save_with_encoding(path, "utf-16-le", False, ExportProgress(),
+                                       lambda document, path, encoding, bom, control:
+                                       document.save_as_encoding(path, control, encoding, bom))
+        assert path.read_bytes().decode("utf-16-le") == "\ufeffhello"
+    finally:
+        controller.close()
+        controller.wait()
+
+
 @pytest.mark.parametrize("encoding,bom", [("utf-16-le", True), ("utf-16-be", True), ("cp949", False)])
 def test_encoded_save_preserves_source_encoding_and_undo(tmp_path, encoding, bom):
     path = tmp_path / "original.txt"

@@ -96,6 +96,22 @@ class CsvTableModel(QAbstractTableModel):
             flags |= Qt.ItemFlag.ItemIsEditable
         return flags
 
+    def copy_value(self, index):
+        """Return complete cell text, or reject lossy display previews."""
+        record = self.cache.get(index.row())
+        if record is None:
+            self._request(index.row())
+            return None
+        self.cache.move_to_end(index.row())
+        if index.column() >= len(record.fields):
+            return ""
+        field = record.fields[index.column()]
+        if field.truncated:
+            raise ValueError("셀의 앞부분만 표시되어 복사할 수 없습니다. 셀 상세 보기에서 내용을 확인하세요.")
+        if not field.valid_utf8:
+            raise ValueError("셀에 잘못된 UTF-8이 있어 내용을 정확하게 복사할 수 없습니다.")
+        return field.value
+
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
         if (role != Qt.ItemDataRole.EditRole or not index.isValid() or self.editing or
                 self.revision is None or not (self.flags(index) & Qt.ItemFlag.ItemIsEditable)):
@@ -267,10 +283,16 @@ class CsvTableView(QTableView):
             for row in range(top, bottom + 1):
                 values = []
                 for column in range(left, right + 1):
-                    value = self.model().data(self.model().index(row, column)) if (row, column) in selected_keys else ""
+                    try:
+                        value = self.model().copy_value(self.model().index(row, column)) if (row, column) in selected_keys else ""
+                    except ValueError as exc:
+                        self.copy_error.emit(str(exc))
+                        return
                     if value is None:
                         self.copy_error.emit("셀을 불러온 후 다시 복사하세요.")
                         return
+                    if len(selected) > 1 and any(character in value for character in ('\t', '\r', '\n', '"')):
+                        value = '"' + value.replace('"', '""') + '"'
                     length += len(value.encode("utf-8")) + 1
                     if length > MAX_COPY_BYTES:
                         self.copy_error.emit("복사할 내용이 너무 큽니다.")
@@ -281,3 +303,4 @@ class CsvTableView(QTableView):
             event.accept()
             return
         super().keyPressEvent(event)
+

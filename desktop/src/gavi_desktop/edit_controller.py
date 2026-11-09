@@ -1,15 +1,18 @@
 """Serialize edit operations and bounded viewport reads off the GUI thread."""
 
+from bisect import bisect_left
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from itertools import pairwise
 from threading import Event, RLock
 
 from PySide6.QtCore import QObject, Signal
 
 from .csv_records import CsvPageStore, detect_separator
-from .edit_page import read_edit_page
+from .edit_page import previous_display_row, read_edit_page
 from .editing import EditingSession, is_boundary, preferred_newline
 from .encoding import detect_encoding, export_encoded_copy
-from .model import ScrollCancelled, move_lines, read_viewport
+from .model import ScrollCancelled, read_viewport
 
 _NO_PUBLISH = object()
 
@@ -48,6 +51,10 @@ class EditController(QObject):
         self._closed = False
         self._session = None
         self._top = 0
+        self._display_page = None
+        self._display_page_top = None
+        self._display_revision = None
+        self._previous_display_rows = OrderedDict()
         self._rows = 30
         self._factory = factory
         self._path = path
@@ -272,7 +279,21 @@ class EditController(QObject):
         if ensure_caret and not visible:
             self._top = self._context_start(document, caret)
             page = read_edit_page(document, self._top, self._rows, skip_bom=self._position_index.skip_bom)
+        self._remember_display_page(page)
         self.updated.emit(page, self._session.selection, document.modified, document.size)
+
+    def _remember_display_page(self, page):
+        if self._display_revision != page.revision:
+            self._previous_display_rows.clear()
+            self._display_revision = page.revision
+        self._display_page = page
+        self._display_page_top = self._top
+        starts = [self._top, *(line.offsets[0] for line in page.lines[1:])]
+        for previous, current in pairwise(starts):
+            self._previous_display_rows[current] = previous
+            self._previous_display_rows.move_to_end(current)
+        while len(self._previous_display_rows) > 4096:
+            self._previous_display_rows.popitem(last=False)
 
     def command(self, command, value=None):
         self._search_cancel.set()
@@ -308,18 +329,117 @@ class EditController(QObject):
                         self._wheel_queued = False
                         completed = True
                         return False
+                original_top = self._top
                 try:
-                    self._top = move_lines(self._session.document, self._top, lines,
-                        lambda generation=generation: generation != self._scroll_generation)
-                    if self._top == self._session.document.size and self._top:
-                        self._top = read_viewport(self._session.document, self._top, self._rows).offset
+                    self._move_display_rows(lines, generation)
                 except ScrollCancelled:
+                    self._top = original_top
                     continue
                 self._publish(False)
         finally:
             if not completed:
                 with self._lock:
                     self._wheel_queued = False
+
+    def _move_display_rows(self, lines, generation):
+        document = self._session.document
+        cancelled = lambda: generation != self._scroll_generation
+        while lines:
+            if cancelled():
+                raise ScrollCancelled()
+            if lines < 0:
+                if self._top == 0:
+                    return
+                previous = self._previous_display_rows.get(self._top)
+                if previous is None:
+                    try:
+                        previous = previous_display_row(document, self._top,
+                                                        skip_bom=self._position_index.skip_bom,
+                                                        cancelled=cancelled)
+                    except InterruptedError as exc:
+                        raise ScrollCancelled() from exc
+                if previous >= self._top:
+                    return
+                self._top = previous
+                lines += 1
+                continue
+            if (self._display_page_top != self._top or
+                    (len(self._display_page.lines) < 2 and not self._display_page.at_end)):
+                page = read_edit_page(document, self._top, max(2, self._rows), skip_bom=self._position_index.skip_bom)
+                self._remember_display_page(page)
+            page = self._display_page
+            if len(page.lines) < 2:
+                return
+            step = min(lines, len(page.lines) - 1)
+            self._top = page.lines[step].offsets[0]
+            lines -= step
+
+    def _vertical_display(self, direction, extend=False, cancelled=lambda: False):
+        """Move by visible fragments without scanning an entire logical line."""
+        if direction not in (-1, 1):
+            raise ValueError("invalid vertical direction")
+        if cancelled():
+            raise InterruptedError("vertical movement cancelled")
+        session = self._session
+        document = session.document
+        caret = session.selection.caret
+        page, top = self._display_page, self._display_page_top
+        if page is None or page.revision != document.revision or not any(
+                line.offsets[0] <= caret <= line.offsets[-1] for line in page.lines):
+            top = self._context_start(document, caret)
+            page = read_edit_page(document, top, max(32, self._rows),
+                                  skip_bom=self._position_index.skip_bom)
+        current = None
+        for index, line in enumerate(page.lines):
+            if line.offsets[0] <= caret <= line.offsets[-1]:
+                if line.continued and caret == line.offsets[-1]:
+                    if index + 1 < len(page.lines) and page.lines[index + 1].offsets[0] == caret:
+                        continue
+                    page = read_edit_page(document, caret, 2, skip_bom=self._position_index.skip_bom)
+                    top = caret
+                    current = 0
+                    break
+                current = index
+                break
+        if current is None:
+            raise OSError("caret is outside the bounded edit page")
+        line = page.lines[current]
+        column = session._preferred_column
+        if column is None:
+            column = bisect_left(line.offsets, caret)
+        if direction > 0:
+            if current + 1 < len(page.lines):
+                target = page.lines[current + 1]
+            elif page.at_end:
+                return
+            else:
+                following = read_edit_page(document, line.offsets[0], 2,
+                                           skip_bom=self._position_index.skip_bom)
+                if len(following.lines) < 2:
+                    return
+                target = following.lines[1]
+        elif current:
+            target = page.lines[current - 1]
+        else:
+            if top == 0:
+                return
+            previous = self._previous_display_rows.get(top)
+            if previous is None:
+                previous = previous_display_row(document, top,
+                                                skip_bom=self._position_index.skip_bom,
+                                                cancelled=cancelled)
+            if previous >= top:
+                return
+            target = read_edit_page(document, previous, 1,
+                                    skip_bom=self._position_index.skip_bom).lines[0]
+        if cancelled():
+            raise InterruptedError("vertical movement cancelled")
+        # A continued row's last offset is also the next row's first offset.
+        # The canvas assigns that shared position to the next row, so do not
+        # target it when moving to this row; otherwise Up can get stuck.
+        last_column = len(target.offsets) - 1 - int(target.continued and len(target.offsets) > 1)
+        session.move(target.offsets[min(column, last_column)], extend)
+        session._preferred_column = column
 
     def select(self, anchor, caret, revision):
         self._search_cancel.set()
@@ -495,7 +615,7 @@ class EditController(QObject):
         try:
             document = self._session.document
             if not isinstance(document, EncodedDocument):
-                document = promote_utf8_document(document, path)
+                document = promote_utf8_document(document, path, model_has_bom=self._position_index.skip_bom)
                 self._session.document = document
                 self.format_promoted.emit()
             warning = transaction(document, path, target, bom, control)
@@ -513,7 +633,9 @@ class EditController(QObject):
             revision, prefix = document.read_versioned(0, min(3, document.size))
             from .encoded_document import EncodedDocument
 
-            source_bom = (not isinstance(document, EncodedDocument) or document.model_may_have_bom) and prefix == b"\xef\xbb\xbf"
+            model_has_signature = (document.model_may_have_bom if isinstance(document, EncodedDocument)
+                                   else self._position_index.skip_bom)
+            source_bom = model_has_signature and prefix == b"\xef\xbb\xbf"
             warning = export_encoded_copy(document, path, target, source_bom=source_bom,
                                           target_bom=bom, newline=newline,
                                           cancelled=control.is_cancelled, progress=control.update,
@@ -577,7 +699,7 @@ class EditController(QObject):
         elif command in ("left", "right", "home", "end"):
             getattr(session, command)(bool(value))
         elif command in ("up", "down"):
-            session.vertical(-1 if command == "up" else 1, bool(value))
+            self._vertical_display(-1 if command == "up" else 1, bool(value))
         elif command in ("backspace", "delete", "select_all", "undo", "redo"):
             getattr(session, command)()
         elif command == "document_home":

@@ -458,30 +458,36 @@ impl EditableDocument {
     }
 
     #[getter]
-    fn size(&self) -> PyResult<u64> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| PyOSError::new_err("document lock poisoned"))?
-            .len())
+    fn size(&self, py: Python<'_>) -> PyResult<u64> {
+        py.allow_threads(|| {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .len())
+        })
     }
 
     #[getter]
-    fn modified(&self) -> PyResult<bool> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| PyOSError::new_err("document lock poisoned"))?
-            .modified())
+    fn modified(&self, py: Python<'_>) -> PyResult<bool> {
+        py.allow_threads(|| {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .modified())
+        })
     }
 
     #[getter]
-    fn revision(&self) -> PyResult<u64> {
-        Ok(self
-            .inner
-            .lock()
-            .map_err(|_| PyOSError::new_err("document lock poisoned"))?
-            .revision())
+    fn revision(&self, py: Python<'_>) -> PyResult<u64> {
+        py.allow_threads(|| {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .revision())
+        })
     }
 
     fn check_unchanged(&self, py: Python<'_>) -> PyResult<bool> {
@@ -713,6 +719,49 @@ fn gavi_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn editable_getters_release_gil_while_waiting_for_document_lock() {
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        pyo3::prepare_freethreaded_python();
+        for which in 0..3 {
+            let document = Arc::new(EditableDocument {
+                inner: Mutex::new(edit_document::EditDocument::open(None).unwrap()),
+            });
+            let guard = document.inner.lock().unwrap();
+            let (started_tx, started_rx) = mpsc::channel();
+            let (probe_tx, probe_rx) = mpsc::channel();
+            let worker_document = Arc::clone(&document);
+            let worker = std::thread::spawn(move || {
+                Python::with_gil(|py| {
+                    started_tx.send(()).unwrap();
+                    match which {
+                        0 => {
+                            worker_document.size(py).unwrap();
+                        }
+                        1 => {
+                            worker_document.modified(py).unwrap();
+                        }
+                        _ => {
+                            worker_document.revision(py).unwrap();
+                        }
+                    }
+                });
+            });
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            let probe = std::thread::spawn(move || {
+                Python::with_gil(|_| probe_tx.send(()).unwrap());
+            });
+            let gil_available = probe_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            drop(guard);
+            worker.join().unwrap();
+            probe.join().unwrap();
+            assert!(gil_available, "getter {which} held the GIL while waiting");
+        }
+    }
     #[test]
     fn mixed_endings_across_chunk_boundaries() {
         let mut scanner = Newlines::default();

@@ -64,7 +64,15 @@ def _window(reader, offset, encoding, limit):
                 if pos >= len(raw) or not anchors[raw[pos]]:
                     pos -= len(pending)
             elif pos >= len(raw) or not anchors[raw[pos]]:
-                uncertain = True
+                index = getattr(reader, "boundary_index", None)
+                checkpoint = index.nearest(begin + pos) if index is not None else None
+                if checkpoint is None or checkpoint < begin:
+                    uncertain = True
+                else:
+                    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+                    decoder.decode(raw[checkpoint - begin:pos], final=False)
+                    pending, _ = decoder.getstate()
+                    pos -= len(pending)
     if begin == 0 and pos == 0:
         bom = _MARKS.get(encoding, b"")
         if bom and raw.startswith(bom):

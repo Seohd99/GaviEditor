@@ -1,4 +1,5 @@
 import codecs
+import weakref
 
 import pytest
 from gavi_desktop import encoded_view
@@ -125,6 +126,63 @@ def test_ambiguous_long_line_boundary_is_marked(encoding):
     page = encoded_view.read_page(reader, 1_000_001, 1, encoding)
     assert page.boundary_uncertain
     assert max(reader.requests) <= MAX_READ
+
+
+@pytest.mark.parametrize("encoding", ["cp949", "euc-kr"])
+def test_boundary_index_recovers_ambiguous_long_line_without_unbounded_reads(encoding):
+    from gavi_desktop.encoded_boundaries import BoundaryIndex
+
+    raw = b"x" + "가".encode(encoding) * 700_000
+    reader = Reader(raw)
+    index = BoundaryIndex(reader, encoding, chunk_size=65_535)
+    reader.boundary_index = index
+    requested = 1_000_000
+    assert encoded_view.read_page(reader, requested, 1, encoding).boundary_uncertain
+    index.build()
+    page = encoded_view.read_page(reader, requested, 1, encoding)
+    assert page.offset == requested - 1
+    assert page.lines[0].startswith("가가")
+    assert not page.boundary_uncertain
+    assert max(reader.requests) <= MAX_READ
+
+
+def test_boundary_index_is_bounded_and_cancellable():
+    from gavi_desktop.encoded_boundaries import BoundaryIndex
+
+    reader = Reader("가".encode("cp949") * 5000)
+    index = BoundaryIndex(reader, "cp949", chunk_size=101, max_checkpoints=4)
+    index.build()
+    assert len(index._points) <= 4
+    assert index.nearest(reader.size) <= reader.size
+    with pytest.raises(InterruptedError):
+        BoundaryIndex(reader, "cp949").build(lambda: True)
+
+
+def test_boundary_index_does_not_keep_closed_reader_alive():
+    from gavi_desktop.encoded_boundaries import BoundaryIndex
+
+    reader = Reader(b"text")
+    reader.boundary_index = BoundaryIndex(reader, "cp949")
+    index = reader.boundary_index
+    reference = weakref.ref(reader)
+    del reader
+    assert reference() is None
+    assert index.nearest(0) == 0
+    with pytest.raises(OSError, match="no longer available"):
+        index.build()
+
+
+def test_boundary_index_handles_cp949_ascii_trails_and_invalid_leads():
+    from gavi_desktop.encoded_boundaries import BoundaryIndex
+
+    pair = b"\x81A"
+    reader = Reader(b"\x81 " + pair * 700_000)
+    reader.boundary_index = BoundaryIndex(reader, "cp949", chunk_size=65_535)
+    reader.boundary_index.build()
+    page = encoded_view.read_page(reader, 1_000_001, 1, "cp949")
+    assert page.offset == 1_000_000
+    assert page.lines[0].startswith(pair.decode("cp949") * 2)
+    assert not page.boundary_uncertain
 
 
 def test_invalid_lead_before_safe_ascii_does_not_shift_boundary():

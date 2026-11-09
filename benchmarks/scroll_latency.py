@@ -69,6 +69,7 @@ def main():
     parser.add_argument("--edit", action="store_true", help="measure the editable canvas")
     parser.add_argument("--utf16", action="store_true", help="use UTF-16 LE BOM input with --edit")
     parser.add_argument("--cp949", action="store_true", help="use CP949 Korean text in read mode")
+    parser.add_argument("--utf8-korean", action="store_true", help="use UTF-8 Korean text in edit mode")
     parser.add_argument("--csv", action="store_true", help="measure the virtual CSV table")
     parser.add_argument("--csv-original-wheel", action="store_true", help="use Qt's original CSV wheel handling")
     args = parser.parse_args()
@@ -76,6 +77,8 @@ def main():
         parser.error("--utf16 requires --edit")
     if args.cp949 and (args.edit or args.csv or args.utf16 or args.line_bytes < 3):
         parser.error("--cp949 requires read mode and at least three bytes per line")
+    if args.utf8_korean and (not args.edit or args.utf16 or args.cp949 or args.csv or args.line_bytes < 4):
+        parser.error("--utf8-korean requires edit mode and at least four bytes per line")
     if args.csv and (args.edit or args.baseline_exe or args.overlay):
         parser.error("--csv cannot be combined with --edit, --baseline-exe or --overlay")
     if args.csv_original_wheel and not args.csv:
@@ -141,6 +144,9 @@ def main():
         elif args.cp949:
             body = "가".encode("cp949") * ((args.line_bytes - 1) // 2)
             line = body + b" " * (args.line_bytes - 1 - len(body)) + b"\n"
+        elif args.utf8_korean:
+            body = "가".encode() * ((args.line_bytes - 1) // 3)
+            line = body + b" " * (args.line_bytes - 1 - len(body)) + b"\n"
         else:
             line = b"x" * (args.line_bytes - 1) + b"\n"
         with path.open("wb") as stream:
@@ -151,7 +157,7 @@ def main():
                 stream.write(line)
         window = Window()
         window.show()
-        window.open_file(path, "cp949" if args.cp949 else None)
+        window.open_file(path, "cp949" if args.cp949 else "utf-8" if args.utf8_korean else None)
         deadline = time.monotonic() + args.timeout
 
         def wait_until(predicate):
@@ -268,6 +274,7 @@ def main():
             "workload": {"bytes": path.stat().st_size, "lines": args.lines,
                          "line_bytes_including_lf": len(line), "newline": "LF",
                          "source_encoding": "utf-16-le-bom" if args.utf16 else "cp949" if args.cp949 else "utf-8",
+                         "korean_utf8": args.utf8_korean,
                          "viewport": [canvas.viewport().width(), canvas.viewport().height()],
                          "mode": "csv" if args.csv else "edit" if args.edit else "read",
                          "offset_unit": "rows" if args.csv else "bytes",

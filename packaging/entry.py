@@ -7,10 +7,13 @@ import gavi_core  # require the bundled native engine at startup
 
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--packaging-smoke-test":
+        import ctypes
         import tempfile
         import time
+        from ctypes import wintypes
         from pathlib import Path
 
+        import PySide6
         from gavi_desktop.app import EditorWindow
         from gavi_desktop.editing import EditingSession
         from PySide6.QtCore import Qt
@@ -22,6 +25,18 @@ def main():
             QMessageBox,
         )
 
+        if not getattr(sys, "frozen", False):
+            raise RuntimeError("Packaging smoke test must run from the bundled executable")
+        bundle = Path(sys._MEIPASS).resolve()
+        for module in (gavi_core, sys.modules["gavi_core.gavi_core"], PySide6):
+            if not Path(module.__file__).resolve().is_relative_to(bundle):
+                raise RuntimeError(f"Runtime module is outside the bundle: {module.__name__}")
+        module_name = ctypes.windll.kernel32.GetModuleFileNameW
+        module_name.argtypes = [wintypes.HMODULE, wintypes.LPWSTR, wintypes.DWORD]
+        module_name.restype = wintypes.DWORD
+        dll_path = ctypes.create_unicode_buffer(32768)
+        if not module_name(sys.dllhandle, dll_path, len(dll_path)) or not Path(dll_path.value).resolve().is_relative_to(bundle):
+            raise RuntimeError("Python runtime DLL is outside the bundle")
         app = QApplication(sys.argv[:1])
         document = gavi_core.EditableDocument()
         document.replace(0, 0, b"old")
@@ -36,6 +51,20 @@ def main():
         QMessageBox.warning = lambda *_args: errors.append(_args[2])
         QMessageBox.question = lambda *_args: QMessageBox.StandardButton.Discard
         with tempfile.TemporaryDirectory() as directory:
+            from gavi_desktop.encoded_boundaries import BoundaryIndex
+            from gavi_desktop.encoded_view import read_page
+            from gavi_desktop.model import CachedReader
+
+            legacy_path = Path(directory) / "legacy.txt"
+            legacy_path.write_bytes(b"x" + "가".encode("cp949") * 700_000)
+            legacy_reader = CachedReader(gavi_core.FileReader(str(legacy_path)))
+            legacy_reader.boundary_index = BoundaryIndex(legacy_reader, "cp949")
+            legacy_reader.boundary_index.build()
+            legacy_page = read_page(legacy_reader, 1_000_000, 1, "cp949")
+            if legacy_page.boundary_uncertain or legacy_page.offset != 999_999 or not legacy_page.lines[0].startswith("가가"):
+                raise RuntimeError("Packaged legacy character boundary lookup failed")
+            del legacy_reader.boundary_index
+            del legacy_reader
             path = Path(directory) / "sample.csv"
             path.write_bytes(b"name,value\nold,text\n")
             window = EditorWindow()

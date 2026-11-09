@@ -1,12 +1,15 @@
 import os
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from gavi_desktop.app import EditorWindow
+from gavi_desktop.app import EditorWindow, Window
 from gavi_desktop.documents import RegistrationDeferred
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtTest import QTest
@@ -19,6 +22,97 @@ def wait_for(app, predicate):
         app.processEvents()
         time.sleep(0.005)
     assert predicate()
+
+
+def test_main_opens_multiple_command_line_files(tmp_path):
+    first = tmp_path / "한글 파일.txt"
+    second = tmp_path / "second file.txt"
+    first.write_bytes(b"first\n")
+    second.write_bytes(b"second\n")
+    script = r'''
+import json
+import sys
+from PySide6.QtCore import QTimer
+from gavi_desktop import app
+
+original = app.EditorWindow
+class TestWindow(original):
+    def show(self):
+        super().show()
+        self.test_timer = QTimer(self)
+        self.test_timer.timeout.connect(self.check_ready)
+        self.test_timer.start(10)
+        QTimer.singleShot(10000, self.timeout)
+
+    def timeout(self):
+        print("TIMEOUT", self.tabs.count(), [(self.tabs.widget(i).first_page,
+              self.tabs.widget(i).viewer.lines) for i in range(self.tabs.count())], flush=True)
+        self.close()
+
+    def check_ready(self):
+        if self.tabs.count() != 2:
+            return
+        panes = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        if not all(pane.viewer.lines for pane in panes):
+            return
+        self.test_timer.stop()
+        print(json.dumps(sorted(pane.viewer.lines[0] for pane in panes)), flush=True)
+        self.close()
+
+app.EditorWindow = TestWindow
+sys.exit(app.main())
+'''
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(Path(__file__).resolve().parents[1] / "src"),
+                                                       env.get("PYTHONPATH"))))
+    result = subprocess.run([sys.executable, "-c", script, str(first), str(second)],
+                            env=env, capture_output=True, text=True, timeout=20, check=False)
+    assert result.returncode == 0, result.stderr
+    assert '["first", "second"]' in result.stdout
+
+
+def test_hidden_tab_first_paint_keeps_completed_index_status(tmp_path):
+    first = tmp_path / "first.txt"
+    second = tmp_path / "second.txt"
+    first.write_text("first\n", encoding="utf-8")
+    second.write_text("second\n", encoding="utf-8")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(first)
+        window.open_file(second)
+        wait_for(app, lambda: window.tabs.count() == 2)
+        window.tabs.setCurrentIndex(1)
+        pane = window.tabs.widget(0)
+        wait_for(app, lambda: bool(pane.viewer.lines))
+        wait_for(app, lambda: "indexed" in pane.statusBar().currentMessage() or
+                 "인덱싱 완료" in pane.statusBar().currentMessage())
+        assert not pane.first_page
+        message = pane.statusBar().currentMessage()
+        window.tabs.setCurrentWidget(pane)
+        wait_for(app, lambda: pane.first_page)
+        assert pane.statusBar().currentMessage() == message
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+
+
+def test_hidden_first_page_does_not_report_wait_as_render_time():
+    app = QApplication.instance() or QApplication([])
+    pane = Window()
+    try:
+        pane.open_started = time.perf_counter() - 60
+        pane._first_page_hidden = True
+        pane._painted()
+        assert "첫 화면" not in pane.statusBar().currentMessage()
+        assert "인덱싱 중" in pane.statusBar().currentMessage()
+    finally:
+        pane.close()
+        pane.pool.shutdown(wait=True)
+        app.processEvents()
 
 
 def test_toolbar_reuses_working_menu_actions(monkeypatch):

@@ -1,6 +1,7 @@
 """Opt-in large allocated CSV edit/save check with a full output hash."""
 
 import argparse
+import faulthandler
 import hashlib
 import json
 import os
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--size-mib", required=True, type=int, help="minimum source size, explicitly selected")
+    parser.add_argument("--trace-stalls", action="store_true", help="print thread traces every 500ms during save")
     args = parser.parse_args()
     if not 1 <= args.size_mib <= 10240:
         parser.error("size must be 1 to 10240 MiB")
@@ -88,12 +90,21 @@ def main():
             timer.timeout.connect(lambda: ticks.append(time.perf_counter()))
             timer.start()
             started = time.perf_counter()
+            trace = tempfile.TemporaryFile(mode="w+t", encoding="utf-8") if args.trace_stalls else None  # noqa: SIM115 - closed in finally
+            if trace is not None:
+                faulthandler.dump_traceback_later(.5, repeat=True, file=trace)
             try:
                 if not window.save_current():
                     raise RuntimeError("save did not start")
+                save_start_ms = (time.perf_counter() - started) * 1000
                 wait_for(lambda: pane.edit_pending == 0 and not pane.edit_saving and not pane.edit_dirty)
             finally:
                 timer.stop()
+                if trace is not None:
+                    faulthandler.cancel_dump_traceback_later()
+                    trace.seek(0)
+                    print(trace.read(), file=sys.stderr)
+                    trace.close()
             finished = time.perf_counter()
             save_ms = (finished - started) * 1000
             gaps = [1000 * (right - left) for left, right in zip([started, *ticks], [*ticks, finished], strict=True)]
@@ -107,6 +118,7 @@ def main():
                               "source_sparse": sparse, "logical_records": blocks * 4096,
                               "loaded_rows": model.known, "cached_rows": len(model.cache),
                               "saved_bytes": path.stat().st_size, "save_ms": round(save_ms, 2),
+                              "save_start_handler_ms": round(save_start_ms, 2),
                               "save_ui_timer_ticks": len(ticks),
                               "save_ui_timer_max_gap_ms": round(max(gaps), 2),
                               "peak_process_working_set_bytes": peak_memory_bytes(),

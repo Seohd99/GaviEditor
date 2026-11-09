@@ -47,6 +47,7 @@ try {
 }
 $executable = Join-Path $output ($Name + '.exe')
 if (-not (Test-Path $executable)) { throw "Portable executable was not produced: $executable" }
+Invoke-Checked $Python @('scripts/collect_licenses.py', $output)
 $oldPlatform = $env:QT_QPA_PLATFORM
 try {
     $env:QT_QPA_PLATFORM = 'offscreen'
@@ -60,5 +61,25 @@ try {
 } finally {
     $env:QT_QPA_PLATFORM = $oldPlatform
 }
+$isolatedInfo = [System.Diagnostics.ProcessStartInfo]::new()
+$isolatedInfo.FileName = $executable
+$isolatedInfo.Arguments = '--packaging-smoke-test'
+$isolatedInfo.WorkingDirectory = $work
+$isolatedInfo.UseShellExecute = $false
+$isolatedInfo.CreateNoWindow = $true
+$isolatedInfo.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Hidden
+$isolatedInfo.EnvironmentVariables.Remove('PYTHONHOME')
+$isolatedInfo.EnvironmentVariables.Remove('PYTHONPATH')
+$isolatedInfo.EnvironmentVariables.Remove('VIRTUAL_ENV')
+$isolatedInfo.EnvironmentVariables.Remove('CONDA_PREFIX')
+$isolatedInfo.EnvironmentVariables['PATH'] = Join-Path $env:SystemRoot 'System32'
+$isolatedInfo.EnvironmentVariables['QT_QPA_PLATFORM'] = 'offscreen'
+$isolated = [System.Diagnostics.Process]::Start($isolatedInfo)
+if (-not $isolated.WaitForExit(30000)) {
+    $isolated.Kill()
+    $isolated.WaitForExit()
+    throw 'Isolated packaged smoke test timed out.'
+}
+if ($isolated.ExitCode -ne 0) { throw "Isolated packaged smoke test failed with exit code $($isolated.ExitCode)." }
 Write-Host "Portable build verified: $executable"
 

@@ -14,19 +14,20 @@ class ExternalFormat:
         pass
 
 
-def promote_utf8_document(native, path):
+def promote_utf8_document(native, path, *, model_has_bom=None):
     """Move source-change tracking to the wrapper while retaining native history."""
     from .encoded_save import TrackedSource
 
     source = TrackedSource(path)
     try:
-        bom = source.read(0, min(3, source.size)) == b"\xef\xbb\xbf"
+        bom = (source.read(0, min(3, source.size)) == b"\xef\xbb\xbf"
+               if model_has_bom is None else model_has_bom)
         revision = native.revision
         if not source.check_unchanged():
             raise OSError("source changed while preparing conversion")
         source.close_read()
         native.detach_for_external_tracking(path, revision)
-        return EncodedDocument(native, source, ExternalFormat("utf-8", bom), model_may_have_bom=True)
+        return EncodedDocument(native, source, ExternalFormat("utf-8", bom), model_may_have_bom=bom)
     except BaseException:
         source.close_read()
         raise

@@ -4,17 +4,27 @@
 
 | 완료 조건 | 현재 근거 | 남은 확인·제한 |
 |---|---|---|
-| 여러 파일을 탭으로 열고 이동 | `desktop/tests/test_tabs.py`: 독립 탭, 중복 열기 및 읽기·편집 포커스의 탭 전환 | 실제 Windows 입력과 장시간 사용 검증 부족 |
-| 새 문서 작성·편집 | `desktop/tests/test_edit_app.py`: 새 문서 편집, 닫기 취소 및 저장. Windows 창에서 합성 입력으로 새 문서 작성·수정 표시 확인 | 실제 창에서 새 문서의 다른 이름 저장은 대화상자 자동화 실패로 미검증 |
+| 여러 파일을 탭으로 열고 이동 | `desktop/tests/test_tabs.py`: 독립 탭, 중복 열기, 읽기·편집 포커스의 탭 전환 및 별도 프로세스에서 한글·공백 경로 두 개로 시작해 각 내용을 읽는 검사. Windows 탐색기에서 테스트 파일 두 개를 선택해 portable exe 바로가기로 끌어 놓은 뒤 실제 창의 두 탭과 전환을 확인 | 합성 입력을 사용했으며 물리 입력과 장시간 사용은 검증 부족 |
+| 새 문서 작성·편집 | `desktop/tests/test_edit_app.py`: 새 문서 편집, 닫기 취소 및 저장. Windows 창에서 합성 입력 후 다른 이름으로 저장하고 파일의 19바이트 내용을 확인 | 물리 키보드 입력은 미검증 |
 | 기존 파일 편집 | `test_edit_app.py`, `test_encoded_ui.py`: UTF-8 및 비 UTF-8 편집·저장. Windows 창에서 별도 ASCII 파일에 합성 입력 후 저장 바이트 확인. 실제 할당 1 GiB UTF-16 반복 파일의 offscreen 편집·저장 전체 SHA-256 확인 | 일반 대용량 비 UTF-8 문서와 물리 키보드 입력은 미검증 |
-| Undo/Redo | `test_editing.py`, `test_editable_native.py`, `test_csv_ui.py`와 Rust `edit_document` 테스트 | 실제 IME 조합·복잡한 선택의 전체 경우는 미검증 |
+| Undo/Redo | `test_editing.py`, `test_editable_native.py`, `test_csv_ui.py`와 Rust `edit_document` 테스트. Windows 창에서 합성 입력을 Ctrl+Z로 취소하고 Ctrl+Y로 복원한 뒤 저장 내용 확인 | 실제 IME 조합·복잡한 선택의 전체 경우는 미검증 |
 | 안전한 저장 | `test_encoded_save.py`, `test_edit_app.py`, Rust 저장 테스트: 외부 변경, 취소, 쓰기 실패, 잠금, 임시 경로 재사용 | 최종 검사 후 외부 경합, Windows ACL·네트워크 파일 시스템의 보장은 제한됨 |
-| 주요 인코딩 | `test_encoding.py`, `test_encoded_view.py`, `test_encoded_ui.py`: UTF-8/BOM, UTF-16 LE/BE, CP949, EUC-KR, ASCII | 추정 인코딩은 확정이 아니며 긴 한국어 줄의 일부 위치는 경계 미확인으로 표시 |
+| 주요 인코딩 | `test_encoding.py`, `test_encoded_view.py`, `test_encoded_ui.py`: UTF-8/BOM, UTF-16 LE/BE, CP949, EUC-KR, ASCII. 한국어 인코딩의 긴 줄은 백그라운드 희소 체크포인트가 준비되면 문자 경계를 복구하고 다시 표시 | 추정 인코딩은 확정이 아니며 아직 스캔하지 않았거나 체크포인트 간격이 넓은 일부 위치는 경계 미확인으로 표시 |
 | 인코딩·줄바꿈 변경 | `test_encoding.py`, `test_edit_app.py`, `test_encoded_ui.py`: 변환, 실패 보존, Undo 및 저장 | 실장치 IME와 외부 변경 경합의 모든 조합은 미검증 |
 | CSV/TSV 표 보기 | `test_csv_records.py`, `test_csv_ui.py`: 따옴표·복수 줄·구분자·가상 페이지 | 먼 행은 순차적으로 읽고, 1 MiB 초과 레코드는 미리보기로 제한 |
 | 지원 범위의 CSV 셀 편집·저장 | `test_csv_ui.py`: 편집·Undo·원본 인코딩 저장 | 긴 레코드, 잘못된 UTF-8 셀 등은 수정 제한 |
 | 여러 문서와 창 관리 | `test_tabs.py`, `test_documents.py`: 독립 창, 중복 경로·하드 링크, 닫기와 저장 예약 | 별도 프로세스 간 모든 저장 경합은 보장하지 않음 |
-| 대용량 열기·스크롤 성능 | [성능 기록](performance.md): 1 GiB sparse와 실제 할당 합성 파일, 다중 탭·편집·저장, offscreen 휠 비교 | 단일 실행과 합성 데이터는 일반 파일·장치 성능을 대표하지 않음. 실제 모니터·물리 입력 미검증 |
-| Windows exe 빌드 | `scripts/build-portable.ps1`과 `packaging/entry.py`의 offscreen smoke; 현재 중간 빌드에서 별도 ASCII 파일의 실제 창 편집·저장 확인 | 물리 입력, 다른 PC와 GitHub Actions 실행은 미검증 |
+| 대용량 열기·스크롤 성능 | [성능 기록](performance.md): 1 GiB sparse와 실제 할당 합성 파일, 줄바꿈 없는 1 GiB sparse 편집 끝 이동, 다중 탭·편집·저장, offscreen 휠 비교 | 단일 실행과 합성 데이터는 일반 파일·장치 성능을 대표하지 않음. 실제 모니터·물리 입력 미검증 |
+| Windows exe 빌드 | `scripts/build-portable.ps1`과 `packaging/entry.py`의 일반·제한된 PATH offscreen smoke, 번들 내부 Python DLL·Rust 확장·PySide6 확인; 이전 중간 빌드에서 별도 ASCII 파일의 실제 창 편집·저장 확인 | 물리 입력, 다른 PC와 GitHub Actions 실행은 미검증 |
 
-기능별 세부 제한과 현재 구현은 [설계 문서](phase2-design.md), 측정 명령과 조건은 [벤치마크 안내](../benchmarks/README.md)를 따른다. 실제 Windows IME와 물리 입력, 실제 창의 새 문서 다른 이름 저장 및 Undo·Redo, 다른 PC에서 포터블 폴더 실행과 일반 대용량 비 UTF-8/CSV 데이터 검증은 별도 근거가 필요하다.
+다른 이름 저장의 대상 경로 조회는 백그라운드에서 실행하고, 조회 중 취소와 덮어쓰기 확인을 지원한다. 현재 파일 인코딩 변환의 원본 신원 확인도 작업 스레드에서 수행한다. 지연된 조회 중 UI 타이머가 실행되는지, 취소 시 파일을 만들지 않는지 자동 테스트했다. 비어 있던 대상이 조회 직후 새로 만들어진 경우 저장을 거부하고 새 파일·원본·미저장 편집을 보존하는 UI 회귀 테스트도 추가했다. 덮어쓰기 확인 전후 대상 변경과 다른 탭 충돌도 회귀 테스트로 확인한다. 실제 느린 네트워크 파일 시스템의 검증은 별도로 필요하다.
+
+2026-11-06 전체 pytest는 두 차례 `385 passed` 출력 후 종료 코드 1을 반환했다. CSV 테스트가 닫은 최상위 Qt 위젯의 지연 삭제를 처리한 뒤 재현 조합과 전체 테스트 모두 종료 코드 0으로 통과했다. 라이선스 수집 검사를 포함한 전체 결과는 398개 통과, Qt API 사용 중단 경고 3개다.
+
+현재 작업 트리에서 `cargo test` 29개와 `cargo fmt --check`, `cargo clippy --all-targets`, `ruff check desktop scripts benchmarks`도 확인했다. Clippy는 오류 없이 끝났으며 기존 나머지 연산 두 곳에 `manual_is_multiple_of` 권고 경고를 출력했다.
+
+기존 portable 출력에는 프로젝트 및 의존성 라이선스 파일이 없었다. 빌드 시 프로젝트 MIT, Python 라이선스, LGPL/GPL 원문, Cargo 의존성 라이선스와 버전 목록을 수집하도록 보완했다. Qt·Python에 포함된 모든 제3자 구성 요소의 고지와 정확한 소스 제공 방식은 공개 배포 전에 추가 확인이 필요하다.
+
+2026-11-06 빌드에는 `libcrypto-3-x64.dll`, `libssl-3-x64.dll`, `libffi-8.dll`, `pyexpat.pyd`, `opengl32sw.dll`, Qt Core/Gui/Network/Svg/Widgets 및 이미지·플랫폼 플러그인이 포함된다. OpenSSL DLL 두 개는 빌드 Python의 DLL과 SHA-256이 같고 Python은 OpenSSL 3.5.9를 보고했다. 빌드는 이 일치 조건에서 Apache-2.0 원문과 버전 정보를 수집하며, 동봉 바이너리의 경로·해시 목록도 만든다. 이 목록은 SBOM이 아니다. 해당 Qt wheel에는 SPDX 파일이 없어 Qt와 Python 바이너리의 정확한 제3자 구성·버전·고지와 소스 대응은 여전히 검증되지 않았다.
+
+기능별 세부 제한과 현재 구현은 [설계 문서](phase2-design.md), 측정 명령과 조건은 [벤치마크 안내](../benchmarks/README.md)를 따른다. 실제 Windows IME와 물리 입력, 다른 PC에서 포터블 폴더 실행과 일반 대용량 비 UTF-8/CSV 데이터 검증은 별도 근거가 필요하다.

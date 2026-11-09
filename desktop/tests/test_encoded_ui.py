@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 
 import pytest
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -582,7 +583,53 @@ def test_convert_current_encoding_failure_keeps_original(tmp_path, monkeypatch):
             pane.pool.shutdown(wait=True)
 
 
-def test_convert_current_rejects_same_size_timestamp_replacement(tmp_path, monkeypatch):
+def test_convert_current_source_inspection_does_not_block_ui(tmp_path, monkeypatch):
+    from gavi_desktop import encoded_save
+
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    source = tmp_path / "source.txt"
+    source.write_bytes(b"original")
+    choices = iter([("UTF-8", True), ("LF", True)])
+    monkeypatch.setattr("gavi_desktop.app.QInputDialog.getItem", lambda *args: next(choices))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes
+                        if args[1] == "현재 파일 변환" else QMessageBox.StandardButton.No)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    entered, release = threading.Event(), threading.Event()
+    original = encoded_save._fingerprint
+
+    def delayed(info):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("source inspection did not resume")
+        return original(info)
+
+    window.show()
+    try:
+        window.open_file(source)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        monkeypatch.setattr(encoded_save, "_fingerprint", delayed)
+        assert window.export_current(True)
+        wait_for(app, entered.is_set)
+        ticks = []
+        QTimer.singleShot(10, lambda: ticks.append(True))
+        wait_for(app, lambda: bool(ticks))
+        assert pane.edit_saving and source.read_bytes() == b"original"
+        release.set()
+        wait_for(app, lambda: not pane.edit_saving and pane.first_page)
+        assert source.read_bytes() == b"original"
+    finally:
+        release.set()
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("replace_on_confirmation", [False, True])
+def test_convert_current_rejects_same_size_timestamp_replacement(tmp_path, monkeypatch, replace_on_confirmation):
     from gavi_desktop.encoded_save import _replace_current
 
     monkeypatch.setitem(sys.modules, "gavi_core", core)
@@ -592,7 +639,14 @@ def test_convert_current_rejects_same_size_timestamp_replacement(tmp_path, monke
     choices = iter([("UTF-8", True), ("LF", True)])
     errors = []
     monkeypatch.setattr("gavi_desktop.app.QInputDialog.getItem", lambda *args: next(choices))
-    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+    def question(*args):
+        if args[1] == "현재 파일 변환":
+            if replace_on_confirmation:
+                _replace_current(source, replacement)
+            return QMessageBox.StandardButton.Yes
+        return QMessageBox.StandardButton.No
+
+    monkeypatch.setattr(QMessageBox, "question", question)
     monkeypatch.setattr(QMessageBox, "warning", lambda *args: errors.append(args))
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
@@ -602,9 +656,10 @@ def test_convert_current_rejects_same_size_timestamp_replacement(tmp_path, monke
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
         original_stat = source.stat()
         os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-        _replace_current(source, replacement)
-        assert not window.export_current(True)
-        assert errors
+        if not replace_on_confirmation:
+            _replace_current(source, replacement)
+        assert window.export_current(True)
+        wait_for(app, lambda: bool(errors))
         assert source.read_bytes() == b"external"
     finally:
         window.close()
@@ -823,6 +878,80 @@ def test_readonly_line_numbers_follow_seek(tmp_path, monkeypatch, encoding, bom)
         window._registration_pool.shutdown(wait=True)
         for pane in window._retired:
             pane.pool.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("encoding", ["cp949", "euc-kr"])
+def test_long_legacy_line_refreshes_after_boundary_index_catches_up(tmp_path, monkeypatch, encoding):
+    from gavi_desktop.app import Window
+    from gavi_desktop.encoded_boundaries import BoundaryIndex
+
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    path = tmp_path / "long.txt"
+    path.write_bytes(b"x" + "가".encode(encoding) * 700_000)
+    entered, release = threading.Event(), threading.Event()
+    original = BoundaryIndex.build
+
+    def delayed(self, *args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(BoundaryIndex, "build", delayed)
+    app = QApplication.instance() or QApplication([])
+    pane = Window()
+    try:
+        pane.open_file(path, encoding)
+        wait_for(app, entered.is_set)
+        wait_for(app, lambda: pane.reader is not None and pane.viewer.lines)
+        pane.seek(1_000_000)
+        wait_for(app, lambda: pane.viewer.boundary_uncertain and pane.viewer.offset == 1_000_000)
+        release.set()
+        wait_for(app, lambda: not pane.viewer.boundary_uncertain and pane.viewer.offset == 999_999)
+        assert pane.viewer.lines[0].startswith("가가")
+    finally:
+        release.set()
+        pane.close()
+        pane.pool.shutdown(wait=True)
+
+
+def test_reopen_cancels_stale_legacy_boundary_index(tmp_path, monkeypatch):
+    from gavi_desktop.app import Window
+    from gavi_desktop.encoded_boundaries import BoundaryIndex
+
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_bytes("가".encode("cp949") * 600_000)
+    second.write_bytes(b"new file\n")
+    entered, release, cancelled = threading.Event(), threading.Event(), threading.Event()
+    original = BoundaryIndex.build
+    calls = []
+
+    def delayed(self, is_cancelled, progress):
+        calls.append(self)
+        if len(calls) == 1:
+            entered.set()
+            assert release.wait(5)
+            if is_cancelled():
+                cancelled.set()
+        return original(self, is_cancelled, progress)
+
+    monkeypatch.setattr(BoundaryIndex, "build", delayed)
+    app = QApplication.instance() or QApplication([])
+    pane = Window()
+    try:
+        pane.open_file(first, "cp949")
+        wait_for(app, entered.is_set)
+        pane.open_file(second, "cp949")
+        wait_for(app, lambda: pane.path == str(second) and pane.viewer.lines == ("new file",))
+        release.set()
+        wait_for(app, cancelled.is_set)
+        wait_for(app, pane.pool.idle)
+        assert pane.path == str(second) and pane.viewer.lines == ("new file",)
+        assert not pane.viewer.boundary_uncertain
+    finally:
+        release.set()
+        pane.close()
+        pane.pool.shutdown(wait=True)
 
 
 def test_readonly_line_lookup_discards_stale_results(tmp_path, monkeypatch):

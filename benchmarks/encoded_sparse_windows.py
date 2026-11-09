@@ -118,8 +118,11 @@ def main():
         if not pane.begin_edit():
             raise RuntimeError("encoded edit did not start")
         wait_for(lambda: pane.edit_pending == 0 and pane.edit_canvas is not None and pane.edit_canvas.isEnabled())
-        prepare_ms = (time.perf_counter() - started) * 1000
+        prepared_at = time.perf_counter()
+        prepare_ms = (prepared_at - started) * 1000
         prepare_ticks = len(ticks)
+        prepare_gaps = [1000 * (right - left) for left, right in
+                        zip([started, *ticks], [*ticks, prepared_at], strict=True)]
         snapshot = pane.edit_controller._session.document.snapshot.path
         snapshot_bytes = snapshot.stat().st_size
         pane._edit_command("insert", "X")
@@ -129,8 +132,11 @@ def main():
         if not window.save_current():
             raise RuntimeError("encoded save did not start")
         wait_for(lambda: pane.edit_pending == 0 and not pane.edit_dirty)
-        save_ms = (time.perf_counter() - started) * 1000
+        saved_at = time.perf_counter()
+        save_ms = (saved_at - started) * 1000
         save_ticks = len(ticks)
+        save_gaps = [1000 * (right - left) for left, right in
+                     zip([started, *ticks], [*ticks, saved_at], strict=True)]
         timer.stop()
         with open(path, "rb") as result_file:
             if result_file.read(24) != b"\xff\xfe" + "Xfirst line".encode("utf-16-le"):
@@ -152,6 +158,8 @@ def main():
                           "save_ms": round(save_ms, 2), "peak_process_rss_bytes": peak_memory_bytes(),
                           "source_allocated_bytes": allocated, "source_sparse": sparse,
                           "prepare_ui_timer_ticks": prepare_ticks, "save_ui_timer_ticks": save_ticks,
+                          "prepare_ui_timer_max_gap_ms": round(max(prepare_gaps), 2),
+                          "save_ui_timer_max_gap_ms": round(max(save_gaps), 2),
                           "full_saved_sha256": saved_digest,
                           "note": "offscreen generated input; full output; uncontrolled cache and filesystem"}))
     finally:

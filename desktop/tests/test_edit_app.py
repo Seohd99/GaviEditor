@@ -6,10 +6,10 @@ import time
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QUrl
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QTimer, QUrl
 from PySide6.QtGui import QDragEnterEvent, QDropEvent, QInputMethodEvent, QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -431,6 +431,67 @@ def test_long_line_end_and_fast_input_preserve_bytes(tmp_path, monkeypatch):
                 pane.edit_controller.wait()
 
 
+def test_long_line_wheel_moves_between_display_fragments(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    path = tmp_path / "long-wheel.txt"
+    path.write_bytes(b"x" * 200_000)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        assert pane.begin_edit()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        assert pane.edit_canvas.page.lines[0].offsets[0] == 0
+        pane._edit_command("wheel", 1)
+        wait_for(app, lambda: pane.edit_pending == 0)
+        assert pane.edit_canvas.page.lines[0].offsets[0] == 4096
+        pane._edit_command("wheel", -1)
+        wait_for(app, lambda: pane.edit_pending == 0)
+        assert pane.edit_canvas.page.lines[0].offsets[0] == 0
+        assert pane.edit_canvas.caret == 0
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_long_line_arrow_keys_move_display_rows_and_extend_selection(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    path = tmp_path / "long-arrows.txt"
+    path.write_bytes(b"x" * 200_000)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        assert pane.begin_edit()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        pane.edit_canvas.setFocus()
+        QTest.keyClick(pane.edit_canvas, Qt.Key.Key_Down)
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 4096)
+        QTest.keyClick(pane.edit_canvas, Qt.Key.Key_Down, Qt.KeyboardModifier.ShiftModifier)
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 8192)
+        assert pane.edit_canvas.anchor == 4096
+        QTest.keyClick(pane.edit_canvas, Qt.Key.Key_Up, Qt.KeyboardModifier.ShiftModifier)
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 4096)
+        assert pane.edit_canvas.anchor == 4096
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le"])
 def test_edit_newline_conversion_is_undoable_and_saves(tmp_path, monkeypatch, encoding):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
@@ -563,6 +624,62 @@ def test_failed_edit_encoding_conversion_keeps_edits_and_original_format(tmp_pat
                 pane.edit_controller.wait()
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_save_as_target_inspection_does_not_block_ui(tmp_path, monkeypatch, cancel):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    target = tmp_path / "new.txt"
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    monkeypatch.setattr("gavi_desktop.app.QFileDialog.getSaveFileName", lambda *args: (str(target), ""))
+    entered, release = threading.Event(), threading.Event()
+    original = window.registry.prepare_save
+
+    def slow_prepare(path):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("target inspection did not resume")
+        return original(path)
+
+    window.show()
+    try:
+        window.new_document()
+        pane = window.tabs.currentWidget()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        pane._edit_command("insert", "test")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        monkeypatch.setattr(window.registry, "prepare_save", slow_prepare)
+        assert window.save_current(True)
+        wait_for(app, entered.is_set)
+        ticks = []
+        QTimer.singleShot(10, lambda: ticks.append(True))
+        wait_for(app, lambda: bool(ticks))
+        assert pane.edit_saving and pane.edit_pending and not target.exists()
+        assert not window.close_tab(window.tabs.currentIndex())
+        assert window.tabs.currentWidget() is pane
+        if cancel:
+            progress = window.findChild(QProgressDialog)
+            assert progress is not None
+            wait_for(app, progress.isVisible)
+            progress.canceled.emit()
+        release.set()
+        wait_for(app, lambda: not pane.edit_saving and pane.edit_pending == 0)
+        if cancel:
+            assert not target.exists() and pane.edit_dirty
+        else:
+            assert target.read_bytes() == b"test" and not pane.edit_dirty
+    finally:
+        release.set()
+        assert window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+        app.processEvents()
+
+
 def test_save_as_existing_file_refuses_overwrite_and_keeps_dirty(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
     source = tmp_path / "source.txt"
@@ -585,7 +702,8 @@ def test_save_as_existing_file_refuses_overwrite_and_keeps_dirty(tmp_path, monke
         wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
         QTest.keyClicks(pane.edit_canvas, "X")
         wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
-        assert not window.save_current(True)
+        assert window.save_current(True)
+        wait_for(app, lambda: not pane.edit_saving and pane.edit_pending == 0)
         assert not errors
         assert pane.edit_dirty
         assert source.read_bytes() == b"source"
@@ -734,6 +852,49 @@ def test_utf8_save_as_cleanup_warning_registers_saved_path(tmp_path, monkeypatch
         pane._edit_command("undo", None)
         wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
         assert pane.edit_controller._session.document.read(0, 20) == b"original"
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_save_as_refuses_file_created_after_target_inspection(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    source, target = tmp_path / "source.txt", tmp_path / "target.txt"
+    source.write_bytes(b"source")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    errors = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: errors.append(args))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    monkeypatch.setattr("gavi_desktop.app.QFileDialog.getSaveFileName", lambda *args: (str(target), ""))
+    original_prepare = window.registry.prepare_save
+    calls = []
+
+    def create_before_save(path):
+        calls.append(path)
+        if len(calls) == 2:
+            target.write_bytes(b"external")
+        return original_prepare(path)
+
+    window.show()
+    try:
+        window.open_file(source)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        pane.begin_edit()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        pane._edit_command("insert", "X")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        monkeypatch.setattr(window.registry, "prepare_save", create_before_save)
+        assert window.save_current(True)
+        wait_for(app, lambda: bool(errors) and not pane.edit_saving)
+        assert target.read_bytes() == b"external"
+        assert source.read_bytes() == b"source"
+        assert pane.edit_dirty
     finally:
         window.close()
         window._registration_pool.shutdown(wait=True)

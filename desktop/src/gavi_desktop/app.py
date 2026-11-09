@@ -1,4 +1,3 @@
-import os
 import sys
 import threading
 import time
@@ -104,6 +103,7 @@ class Bridge(QObject):
     search_done = Signal(int, int, object, object)
     line_ready = Signal(int, int, object, object)
     view_newline = Signal(int, object, bool)
+    boundary_progress = Signal(int, object)
 
 
 class Viewer(QAbstractScrollArea):
@@ -398,6 +398,7 @@ class Window(QMainWindow):
         self.bridge.search_done.connect(self._read_search_finished)
         self.bridge.line_ready.connect(self._read_line_ready)
         self.bridge.view_newline.connect(self._view_newline_ready)
+        self.bridge.boundary_progress.connect(self._boundary_index_progress)
         self.pool = TrackedExecutor(max_workers=3, thread_name_prefix="gavi")
         self.generation = 0
         self.request = 0
@@ -433,6 +434,8 @@ class Window(QMainWindow):
         self.size = 0
         self.open_started = 0.0
         self.first_page = False
+        self._first_page_hidden = None
+        self._index_complete_status = None
         self.checkpoints = []
         self._encoding_label = "UTF-8"
         self.edit_controller = None
@@ -1146,6 +1149,8 @@ class Window(QMainWindow):
         self.viewer.viewport().update()
         self.open_started = time.perf_counter()
         self.first_page = False
+        self._first_page_hidden = None
+        self._index_complete_status = None
         self.checkpoints = []
         self.statusBar().showMessage("파일 여는 중…")
 
@@ -1195,6 +1200,8 @@ class Window(QMainWindow):
         self.setWindowTitle(f"{path} — Gavi Editor")
         self.seek(0)
         self._start_view_newline()
+        if reader.view_encoding in ("cp949", "euc-kr"):
+            self._start_boundary_index(generation, reader, self.stop)
         if reader.view_encoding not in ("utf-16-le", "utf-16-be") and all(hasattr(reader, name) for name in ('start_indexing', 'index_status', 'cancel_indexing')):
             try:
                 reader.start_indexing()
@@ -1218,6 +1225,36 @@ class Window(QMainWindow):
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
                 self.bridge.error.emit(generation, f"인덱싱 오류: {exc}")
         self.pool.submit(index)
+
+    def _start_boundary_index(self, generation, reader, stop):
+        from .encoded_boundaries import BoundaryIndex
+
+        index = BoundaryIndex(reader, reader.view_encoding)
+        reader.boundary_index = index
+
+        def run():
+            last = 0.0
+
+            def progress(offset):
+                nonlocal last
+                now = time.monotonic()
+                if now - last >= 0.25 or offset == reader.size:
+                    last = now
+                    self.bridge.boundary_progress.emit(generation, offset)
+
+            try:
+                index.build(stop.is_set, progress)
+            except (InterruptedError, OSError, ValueError):
+                pass  # Keep the existing uncertainty indication if indexing fails.
+
+        self.pool.submit(run)
+
+    def _boundary_index_progress(self, generation, offset):
+        if (generation == self.generation and self.edit_controller is None and
+                self.reader is not None and self.viewer.boundary_uncertain and
+                offset >= self.viewer.offset and self.wheel_request is None and
+                not self._seek_running and self._pending_seek is None):
+            self.seek(self.viewer.offset)
 
     def _start_view_newline(self):
         if self.reader is None or self.edit_controller is not None:
@@ -1352,6 +1389,8 @@ class Window(QMainWindow):
     def _page(self, generation, request, page, _):
         if generation != self.generation or request != self.request:
             return
+        if not self.first_page and self._first_page_hidden is None:
+            self._first_page_hidden = not self.viewer.isVisible()
         self._boundary_label.setVisible(bool(getattr(page, "boundary_uncertain", False)))
         changed = page.offset != self.viewer.offset or self.viewer.top_line is None
         self.viewer.show_page(page)
@@ -1361,6 +1400,12 @@ class Window(QMainWindow):
             self.wheel_request = None
             self._read_scroll()
         self._finish_deferred_resize()
+        if page.boundary_uncertain and self.wheel_request is None and self._pending_seek is None:
+            from .model import MAX_READ
+
+            index = getattr(self.reader, "boundary_index", None)
+            if index is not None and index.nearest(page.offset) >= max(0, page.offset - MAX_READ // 2):
+                self.seek(page.offset)
 
     def _schedule_read_line(self):
         if self.reader is None or self.edit_controller is not None:
@@ -1419,8 +1464,13 @@ class Window(QMainWindow):
     def _painted(self):
         if not self.first_page:
             self.first_page = True
-            elapsed = (time.perf_counter() - self.open_started) * 1000
-            self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | 첫 화면 {elapsed:.1f} ms | 인덱싱 중")
+            if self._index_complete_status is not None:
+                self.statusBar().showMessage(self._index_complete_status)
+            elif self._first_page_hidden:
+                self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | 인덱싱 중")
+            else:
+                elapsed = (time.perf_counter() - self.open_started) * 1000
+                self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | 첫 화면 {elapsed:.1f} ms | 인덱싱 중")
 
     def _cancel_index(self):
         self.stop.set()
@@ -1439,7 +1489,8 @@ class Window(QMainWindow):
                 self._error(self.generation, f"Index error: {state['error']}")
             elif state['complete']:
                 self.index_timer.stop()
-                self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | {state['lines']:,} lines indexed")
+                self._index_complete_status = f"{self.size:,} bytes | {self._encoding_label} | {state['lines']:,} lines indexed"
+                self.statusBar().showMessage(self._index_complete_status)
             else:
                 self._progress(self.generation, state['scanned_bytes'], self.size)
         except Exception as exc:  # noqa: BLE001 - stop polling and report native failures
@@ -1455,7 +1506,8 @@ class Window(QMainWindow):
             self.checkpoints, lines = result
             if self.viewer.lines and self.viewer.top_line is None:
                 self._schedule_read_line()
-            self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | {lines:,}줄 인덱싱 완료")
+            self._index_complete_status = f"{self.size:,} bytes | {self._encoding_label} | {lines:,}줄 인덱싱 완료"
+            self.statusBar().showMessage(self._index_complete_status)
 
     def _error(self, generation, message):
         if generation == self.generation:
@@ -1516,6 +1568,7 @@ class EditorWindow(QMainWindow):
     """Own independent viewer sessions until their background workers stop."""
 
     registered = Signal(object, bool, object)
+    save_target_prepared = Signal(object)
 
     def __init__(self, workspace=None):
         super().__init__()
@@ -1538,6 +1591,7 @@ class EditorWindow(QMainWindow):
         self.tabs.tabBarDoubleClicked.connect(self.close_tab)
         self.setCentralWidget(self.tabs)
         self.registered.connect(self._registered)
+        self.save_target_prepared.connect(self._save_target_ready)
         self._cleanup_timer = QTimer(self)
         self._cleanup_timer.setInterval(200)
         self._cleanup_timer.timeout.connect(self._cleanup_retired)
@@ -1696,18 +1750,74 @@ class EditorWindow(QMainWindow):
         except (ImportError, AttributeError):
             QMessageBox.warning(self, "저장 오류", "저장 엔진을 사용할 수 없습니다.")
             return False
-        if (save_as or document.path is None) and path.exists() and (
-                document.path is None or os.path.normcase(str(path.resolve())) !=
-                os.path.normcase(str(document.path.resolve()))):
+        if save_as or document.path is None:
+            cancelled = threading.Event()
+            progress = QProgressDialog("저장 대상 확인 중…", "취소", 0, 0, self)
+            progress.setWindowModality(Qt.WindowModality.NonModal)
+            progress.setMinimumDuration(250)
+            progress.canceled.connect(cancelled.set)
+            show_timer = QTimer(progress)
+            show_timer.setSingleShot(True)
+            show_timer.timeout.connect(progress.show)
+            show_timer.start(250)
+            session.edit_pending += 1
+            session.edit_saving = True
+            session.edit_canvas.setEnabled(False)
+            if session.csv_view is not None:
+                session.csv_view.setEnabled(False)
+
+            def prepare():
+                overwrite = None
+                error = None
+                try:
+                    target_key = self.registry.prepare_save(path)
+                    if path.exists() and target_key != document._path_key:
+                        overwrite = OverwriteTarget(path)
+                except Exception as exc:  # noqa: BLE001 - report worker failures in the UI
+                    error = str(exc)
+                self.save_target_prepared.emit((session, document, path, close_after, progress,
+                                                cancelled, overwrite, error))
+
             try:
-                overwrite = OverwriteTarget(path)
-            except (OSError, ValueError) as exc:
-                QMessageBox.warning(self, "저장 오류", str(exc))
+                session.pool.submit(prepare)
+            except RuntimeError:
+                session.edit_pending -= 1
+                session.edit_saving = False
+                session.edit_canvas.setEnabled(True)
+                if session.csv_view is not None:
+                    session.csv_view.setEnabled(True)
+                progress.deleteLater()
                 return False
-            if QMessageBox.question(self, "덮어쓰기", f"이미 존재하는 파일을 덮어쓰시겠습니까?\n{path}",
-                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
-                return False
+            return True
+        return self._start_save(session, document, path, close_after, overwrite, SaveControl)
+
+    def _save_target_ready(self, result):
+        session, document, path, close_after, progress, cancelled, overwrite, error = result
+        for timer in progress.findChildren(QTimer):
+            timer.stop()
+        progress.canceled.disconnect(cancelled.set)
+        progress.close()
+        progress.deleteLater()
+        session.edit_pending = max(0, session.edit_pending - 1)
+        session.edit_saving = False
+        session.edit_canvas.setEnabled(True)
+        if session.csv_view is not None:
+            session.csv_view.setEnabled(True)
+        if cancelled.is_set():
+            return
+        if error:
+            QMessageBox.warning(self, "저장 오류", error)
+            return
+        if overwrite is not None and QMessageBox.question(
+                self, "덮어쓰기", f"이미 존재하는 파일을 덮어쓰시겠습니까?\n{path}",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        from gavi_core import SaveControl
+
+        self._start_save(session, document, path, close_after, overwrite, SaveControl)
+
+    def _start_save(self, session, document, path, close_after, overwrite, SaveControl):
 
         def transaction(native, target, control):
             prepared_key = self.registry.prepare_save(target)
@@ -1793,23 +1903,9 @@ class EditorWindow(QMainWindow):
             if choice == QMessageBox.StandardButton.Cancel:
                 return False
             bom = choice == QMessageBox.StandardButton.Yes
-        overwrite = None
         if replace_current:
             path = session.path
-            try:
-                from gavi_core import OverwriteTarget
-
-                from .encoded_save import _fingerprint
-
-                expected_source = getattr(session.reader, "source_fingerprint", None)
-                if expected_source is None or _fingerprint(Path(path).stat()) != expected_source:
-                    raise OSError("열린 뒤 파일이 변경되었습니다. 다시 여세요.")
-                overwrite = OverwriteTarget(Path(path))
-                if _fingerprint(Path(path).stat()) != expected_source:
-                    raise OSError("열린 뒤 파일이 변경되었습니다. 다시 여세요.")
-            except (ImportError, AttributeError, OSError, ValueError) as exc:
-                QMessageBox.warning(self, "변환 오류", str(exc))
-                return False
+            expected_source = getattr(session.reader, "source_fingerprint", None)
             if QMessageBox.question(self, "현재 파일 변환", "현재 파일을 변환해 덮어쓰시겠습니까?",
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -1846,8 +1942,16 @@ class EditorWindow(QMainWindow):
 
         session.edit_exported.connect(finished)
         def transaction(reader, destination, encoding, source, source_bom, target_bom, newline, state):
+            from gavi_core import OverwriteTarget
+
+            from .encoded_save import _fingerprint
             from .encoding import convert_replace
 
+            if expected_source is None or _fingerprint(Path(destination).stat()) != expected_source:
+                raise OSError("열린 뒤 파일이 변경되었습니다. 다시 여세요.")
+            overwrite = OverwriteTarget(Path(destination))
+            if _fingerprint(Path(destination).stat()) != expected_source:
+                raise OSError("열린 뒤 파일이 변경되었습니다. 다시 여세요.")
             key = self.registry.prepare_save(destination)
             prepared = self.registry.prepare_open(destination)
             with self._registry_lock:

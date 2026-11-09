@@ -8,6 +8,7 @@ from PySide6.QtCore import QEvent, QPointF, QRect, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QFontDatabase,
+    QFontInfo,
     QInputMethodEvent,
     QPainter,
     QStaticText,
@@ -30,6 +31,7 @@ class EditCanvas(QAbstractScrollArea):
         self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.page = None
         self.anchor = self.caret = 0
         self._drag_anchor = None
@@ -40,12 +42,14 @@ class EditCanvas(QAbstractScrollArea):
         self.monitor = None
         self._last_paint = None
         self._layouts = OrderedDict()
+        self._line_widths = OrderedDict()
         self._number_layouts = OrderedDict()
         self.document_size = 0
         self.top_line = None
         self.verticalScrollBar().setRange(0, 0)
         self.verticalScrollBar().valueChanged.connect(self._scrollbar_changed)
         self._row_count = 0
+        self.horizontalScrollBar().setRange(0, 0)
 
     def show_edit_page(self, page, selection, size=0):
         previous_revision = self.page.revision if self.page is not None else None
@@ -53,6 +57,9 @@ class EditCanvas(QAbstractScrollArea):
         self.page = page
         self.document_size = size
         self.anchor, self.caret = selection.anchor, selection.caret
+        self._update_horizontal_range()
+        if previous_selection != (self.anchor, self.caret):
+            self._ensure_caret_visible()
         bar = self.verticalScrollBar()
         previous = bar.blockSignals(True)
         bar.setRange(0, 1_000_000 if size else 0)
@@ -70,10 +77,44 @@ class EditCanvas(QAbstractScrollArea):
 
     def scrollContentsBy(self, dx, dy):
         # Bar values are document offsets, not pixel positions.
-        pass
+        if dx:
+            self.viewport().update()
+
+    def _update_horizontal_range(self):
+        if self.page is None:
+            return
+        metrics = self.fontMetrics()
+        widths = []
+        for line in self.page.lines:
+            width = self._line_widths.get(line.text)
+            if width is None:
+                if len(line.text) > 512 and line.text.isascii() and line.text.isprintable() and QFontInfo(self.font()).fixedPitch():
+                    width = metrics.horizontalAdvance("M") * len(line.text)
+                else:
+                    width = metrics.horizontalAdvance(line.text)
+                self._line_widths[line.text] = width
+                if len(self._line_widths) > 512:
+                    self._line_widths.popitem(last=False)
+            self._line_widths.move_to_end(line.text)
+            widths.append(width)
+        bar = self.horizontalScrollBar()
+        available = max(1, self.viewport().width() - self.text_origin())
+        bar.setPageStep(available)
+        bar.setRange(0, max(0, max(widths, default=0) - available + 8))
+
+    def _ensure_caret_visible(self):
+        rect = self._caret_rect()
+        if rect is None:
+            return
+        bar = self.horizontalScrollBar()
+        if rect.x() < self.text_origin():
+            bar.setValue(bar.value() + rect.x() - self.text_origin())
+        elif rect.right() >= self.viewport().width():
+            bar.setValue(bar.value() + rect.right() - self.viewport().width() + 8)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._update_horizontal_range()
         rows = max(1, self.viewport().height() // max(1, self.fontMetrics().height()))
         if rows != self._row_count:
             self._row_count = rows
@@ -86,17 +127,26 @@ class EditCanvas(QAbstractScrollArea):
                 return composition[2]
         if self.page is not None:
             for row, line in enumerate(self.page.lines):
+                if self._at_continuation_boundary(row, self.caret):
+                    continue
                 if line.offsets[0] <= self.caret <= line.offsets[-1]:
                     col = bisect_left(line.offsets, self.caret)
-                    x = self.text_origin() + self.fontMetrics().horizontalAdvance(line.text[:col])
+                    x = self.text_origin() + self.fontMetrics().horizontalAdvance(line.text[:col]) - self.horizontalScrollBar().value()
                     return QRect(x, row * self.fontMetrics().height(), 2, self.fontMetrics().height())
         return None
+
+    def _at_continuation_boundary(self, row, offset):
+        lines = self.page.lines
+        return (row + 1 < len(lines) and lines[row].continued and
+                lines[row].offsets[-1] == offset == lines[row + 1].offsets[0])
 
     def _composition_layout(self):
         if not self._preedit or self.page is None:
             return None
         start, end = sorted((self.anchor, self.caret))
         for row, line in enumerate(self.page.lines):
+            if self._at_continuation_boundary(row, start):
+                continue
             if not line.offsets[0] <= start <= line.offsets[-1]:
                 continue
             first = bisect_left(line.offsets, start)
@@ -122,7 +172,7 @@ class EditCanvas(QAbstractScrollArea):
             layout.endLayout()
             cursor_units, visible, color = self._preedit_cursor
             x = text_line.cursorToX(offset + cursor_units)[0]
-            rect = QRect(self.text_origin() + round(x), row * self.fontMetrics().height(), 2,
+            rect = QRect(self.text_origin() + round(x) - self.horizontalScrollBar().value(), row * self.fontMetrics().height(), 2,
                          self.fontMetrics().height())
             return row, layout, rect, visible, color
         return None
@@ -159,7 +209,9 @@ class EditCanvas(QAbstractScrollArea):
                      Qt.InputMethodQuery.ImAnchorPosition, Qt.InputMethodQuery.ImCurrentSelection):
             if self.page is None:
                 return "" if query in (Qt.InputMethodQuery.ImSurroundingText, Qt.InputMethodQuery.ImCurrentSelection) else 0
-            for line in self.page.lines:
+            for row, line in enumerate(self.page.lines):
+                if self._at_continuation_boundary(row, self.caret):
+                    continue
                 if line.offsets[0] <= self.caret <= line.offsets[-1]:
                     cursor = bisect_left(line.offsets, self.caret)
                     first = max(0, cursor - 1024)
@@ -222,6 +274,7 @@ class EditCanvas(QAbstractScrollArea):
         metrics = self.fontMetrics()
         height = metrics.height()
         text_origin = self.text_origin()
+        text_x = text_origin - self.horizontalScrollBar().value()
         painter.fillRect(QRect(0, 0, text_origin - 8, self.viewport().height()), self.palette().alternateBase())
         start, end = sorted((self.anchor, self.caret))
         if self.page is not None:
@@ -243,17 +296,20 @@ class EditCanvas(QAbstractScrollArea):
                     self._number_layouts.move_to_end(labels[row])
                     x = text_origin - 16 - metrics.horizontalAdvance(labels[row])
                     painter.drawStaticText(x, y, number)
+                painter.save()
+                painter.setClipRect(QRect(text_origin, y, max(0, self.viewport().width() - text_origin), height))
                 a = max(start, line.offsets[0])
                 b = min(end, line.offsets[-1])
                 if a < b and (composition is None or composition[0] != row):
                     left = bisect_left(line.offsets, a)
                     right = bisect_left(line.offsets, b)
-                    x1 = text_origin + metrics.horizontalAdvance(line.text[:left])
-                    x2 = text_origin + metrics.horizontalAdvance(line.text[:right])
+                    x1 = text_x + metrics.horizontalAdvance(line.text[:left])
+                    x2 = text_x + metrics.horizontalAdvance(line.text[:right])
                     painter.fillRect(x1, y, max(1, x2 - x1), height, self.palette().highlight())
                 painter.setPen(self.palette().text().color())
                 if composition is not None and composition[0] == row:
-                    composition[1].draw(painter, QPointF(text_origin, y))
+                    composition[1].draw(painter, QPointF(text_x, y))
+                    painter.restore()
                     continue
                 layout = self._layouts.get(line.text)
                 if layout is None:
@@ -263,7 +319,8 @@ class EditCanvas(QAbstractScrollArea):
                     if len(self._layouts) > 512:
                         self._layouts.popitem(last=False)
                 self._layouts.move_to_end(line.text)
-                painter.drawStaticText(text_origin, y, layout)
+                painter.drawStaticText(text_x, y, layout)
+                painter.restore()
             if self.hasFocus():
                 if composition is not None:
                     if composition[3]:
@@ -283,13 +340,15 @@ class EditCanvas(QAbstractScrollArea):
         if event.type() == QEvent.Type.FontChange and hasattr(self, "_layouts"):
             self._layouts.clear()
             self._number_layouts.clear()
+            self._line_widths.clear()
+            self._update_horizontal_range()
 
     def _offset_at(self, point):
         if self.page is None or not self.page.lines:
             return None
         row = max(0, min(len(self.page.lines) - 1, point.y() // self.fontMetrics().height()))
         line = self.page.lines[row]
-        x = max(0, point.x() - self.text_origin())
+        x = max(0, point.x() - self.text_origin() + self.horizontalScrollBar().value())
         metrics = self.fontMetrics()
         low, high = 0, len(line.offsets) - 1
         while low < high:

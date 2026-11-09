@@ -69,4 +69,10 @@ Windows에서 `python benchmarks/encoded_sparse_windows.py --size-mib 1024`는 1
 
 `--cp949`는 한국어 CP949 합성 파일의 읽기 스크롤을 측정한다. `--baseline-exe`와 함께 이전 portable 코드와 비교할 수 있다.
 
+`--edit --utf8-korean`은 반복 한글로 구성한 UTF-8 편집 스크롤을 측정한다. 이 옵션은 UTF-8을 수동 선택하며 `--lines`, `--line-bytes`, `--events`, `--interval-ms`와 함께 사용한다. 동일한 native 확장과 `--baseline-exe`를 지정해 이전 portable 코드와 비교할 수 있다.
+
 `--csv` 측정은 스크롤이 가라앉은 뒤 최상단 행의 두 필드를 생성한 데이터와 대조하고, 알려진 행 수와 캐시 크기도 JSON에 기록한다. 행마다 같은 값을 생성하므로 이 검사는 행 위치의 정확성까지 보장하지 않는다.
+
+`python benchmarks/csv_allocated_windows.py --size-mib 1024`는 실제 할당된 따옴표·복수 줄 CSV의 첫 셀을 표에서 수정해 저장하고 결과 전체 SHA-256을 대조한다. 크기는 명시해야 하고 원본과 임시 저장을 위한 디스크 공간이 필요하다. 저장 중 UI 타이머 간격을 기록하며 `--trace-stalls`는 진단용 스레드 스택을 출력한다. 반복 합성 데이터이므로 일반 CSV와 물리 입력 지연을 대표하지 않는다.
+
+`python benchmarks/long_line_sparse_windows.py`는 Windows에서 줄바꿈이 없는 논리 크기 1 GiB sparse 파일을 열고 편집 모드의 끝 이동과 끝부분 입력을 확인한다. 저장은 하지 않으며 대부분이 sparse NUL인 합성 파일과 offscreen 측정은 실제 대용량 텍스트나 물리 입력 성능을 대표하지 않는다.

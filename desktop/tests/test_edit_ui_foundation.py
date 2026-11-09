@@ -49,6 +49,41 @@ def test_canvas_dispatches_input_and_maps_mouse_to_byte_boundaries():
     canvas.close()
 
 
+def test_horizontal_scroll_exposes_long_line_and_maps_caret_and_mouse():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    canvas.resize(300, 160)
+    canvas.show()
+    document = MemoryDocument(("a" * 100 + "가😀z").encode())
+    page = read_edit_page(document, 0, 3)
+    canvas.show_edit_page(page, Selection(0, 0))
+    app.processEvents()
+    bar = canvas.horizontalScrollBar()
+    assert bar.maximum() > 0
+    bar.setValue(bar.maximum())
+    app.processEvents()
+    before_emoji = len(("a" * 100 + "가").encode())
+    x = canvas.text_origin() + canvas.fontMetrics().horizontalAdvance("a" * 100 + "가") - bar.value()
+    assert canvas._offset_at(QPoint(x, 3)) == before_emoji
+    canvas.show_edit_page(page, Selection(before_emoji, before_emoji))
+    assert canvas.text_origin() <= canvas._caret_rect().x() < canvas.viewport().width()
+    canvas.close()
+
+
+def test_caret_and_ime_use_next_row_at_continuation_boundary():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    canvas.resize(400, 160)
+    canvas.show()
+    canvas.show_edit_page(read_edit_page(MemoryDocument(b"x" * 5000), 0, 3), Selection(4096, 4096))
+    assert canvas._caret_rect().y() == canvas.fontMetrics().height()
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorPosition) == 0
+    QApplication.sendEvent(canvas, QInputMethodEvent("z", []))
+    assert canvas._composition_layout()[0] == 1
+    canvas.close()
+    app.processEvents()
+
+
 def test_line_labels_keep_long_line_fragments_on_same_logical_line():
     app = QApplication.instance() or QApplication([])
     canvas = EditCanvas()
@@ -141,6 +176,7 @@ def test_controller_serializes_rapid_input_and_rejects_stale_selection():
     controller.command("undo")
     wait_for(app, lambda: updates[-1][0].lines[0].text == "ab")
     controller.close()
+    controller.wait()
 
 
 def test_edit_seek_cancels_inflight_search(monkeypatch):

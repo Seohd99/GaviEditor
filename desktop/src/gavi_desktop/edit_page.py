@@ -1,11 +1,47 @@
 """Bounded editable viewport with an exact mapping back to source bytes."""
 
+import codecs
+from collections import deque
 from dataclasses import dataclass
+from itertools import accumulate
 
 from .editing import _unit_length, is_boundary
 
 PAGE_BYTES = 256 * 1024
 MAX_COLUMNS = 4096
+
+
+def previous_display_row(document, offset, *, skip_bom=False, cancelled=lambda: False):
+    """Find a nearby preceding fragment without scanning an entire long line."""
+    if cancelled():
+        raise InterruptedError("display row lookup cancelled")
+    start = max(0, offset - (MAX_COLUMNS * 4 + 4))
+    while start < offset and not is_boundary(document, start):
+        start += 1
+    raw = document.read(start, offset - start)
+    if len(raw) != offset - start:
+        raise OSError("document read truncated")
+    end = len(raw)
+    if raw.endswith(b"\r\n"):
+        end -= 2
+    elif raw.endswith((b"\r", b"\n")):
+        end -= 1
+    begin = max(raw.rfind(b"\r", 0, end), raw.rfind(b"\n", 0, end)) + 1
+    if skip_bom and start == 0 and begin == 0 and raw.startswith(b"\xef\xbb\xbf"):
+        begin = 3
+    offsets = deque(maxlen=MAX_COLUMNS)
+    pos = begin
+    while pos < end:
+        if pos % 256 == 0 and cancelled():
+            raise InterruptedError("display row lookup cancelled")
+        offsets.append(pos)
+        pos += _unit_length(raw, pos)
+    if cancelled():
+        raise InterruptedError("display row lookup cancelled")
+    if pos != end:
+        raise OSError("display row ended inside a character")
+    result = start + (offsets[0] if offsets else begin)
+    return 0 if skip_bom and result == 3 else result
 
 
 @dataclass(frozen=True)
@@ -45,6 +81,35 @@ def read_edit_page(document, offset, count, *, skip_bom=False):
     offsets = [offset + start]
     while (index < len(raw) and len(rows) < count and
            (index < PAGE_BYTES or (text and raw[index] in (10, 13)))):
+        # Build a full ASCII fragment in C instead of decoding every byte in Python.
+        limit = index + MAX_COLUMNS
+        if not text and limit < len(raw) and limit <= PAGE_BYTES:
+            fragment = raw[index:limit]
+            if (fragment.isascii() and b"\r" not in fragment and b"\n" not in fragment and
+                    raw[limit] not in (10, 13)):
+                rows.append(EditLine(fragment.decode("ascii"),
+                                     tuple(range(offset + index, offset + limit + 1)), True))
+                index = start = limit
+                offsets = [offset + index]
+                continue
+        if not text and raw[index] >= 128:
+            # Decode a bounded valid UTF-8 block at once, retaining byte offsets.
+            block = raw[index:min(len(raw), PAGE_BYTES, index + MAX_COLUMNS * 4 + 4)]
+            try:
+                decoded, _ = codecs.utf_8_decode(block, "strict", False)
+            except UnicodeDecodeError:
+                decoded = ""
+            fragment = decoded[:MAX_COLUMNS]
+            if len(fragment) == MAX_COLUMNS and "\r" not in fragment and "\n" not in fragment:
+                lengths = (1 if ord(char) < 0x80 else 2 if ord(char) < 0x800 else
+                           3 if ord(char) < 0x10000 else 4 for char in fragment)
+                positions = tuple(accumulate(lengths, initial=offset + index))
+                limit = positions[-1] - offset
+                if limit < len(raw) and raw[limit] not in (10, 13):
+                    rows.append(EditLine(fragment, positions, True))
+                    index = start = limit
+                    offsets = [offset + index]
+                    continue
         byte = raw[index]
         if byte in (10, 13):
             unit = _unit_length(raw, index)
