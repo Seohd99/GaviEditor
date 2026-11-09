@@ -1,0 +1,223 @@
+import os
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from gavi_desktop import font_settings as fs
+from PySide6.QtCore import QSettings
+from PySide6.QtGui import QFont
+from PySide6.QtWidgets import QApplication
+
+
+def app():
+    return QApplication.instance() or QApplication([])
+
+
+def config_file():
+    return Path(os.environ[fs.CONFIG_DIR_ENV]) / "GaviEditor.ini"
+
+
+def write_config(text):
+    path = config_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_single_notch_steps_once_in_each_direction():
+    zoom = fs.WheelZoom()
+    assert zoom.feed(120, 0, 1.0) == 1
+    assert zoom.feed(-120, 0, 2.0) == -1
+
+
+def test_high_resolution_deltas_accumulate_to_one_step():
+    zoom = fs.WheelZoom()
+    steps = [zoom.feed(8, 0, 1.0 + i * 0.001) for i in range(15)]
+    assert steps == [0] * 14 + [1]
+
+
+def test_pixel_delta_is_used_only_without_angle_delta():
+    zoom = fs.WheelZoom()
+    assert zoom.feed(0, 60, 1.0) == 0
+    assert zoom.feed(0, 60, 1.01) == 1
+    assert zoom.feed(0, 0, 1.2) == 0
+
+
+def test_multi_notch_event_changes_at_most_one_step():
+    zoom = fs.WheelZoom()
+    assert zoom.feed(360, 0, 1.0) == 1
+    assert zoom.feed(0, 0, 1.1) == 0
+
+
+def test_fast_free_spin_is_rate_limited_and_not_queued():
+    zoom = fs.WheelZoom()
+    # 100 notches in 0.5 s, as a free-spinning wheel can produce.
+    steps = [zoom.feed(120, 0, 1.0 + i * 0.005) for i in range(100)]
+    applied = sum(steps)
+    assert 1 <= applied <= int(0.5 / fs.WheelZoom.MIN_STEP_INTERVAL) + 1
+    # Nothing keeps zooming once the input stops.
+    assert zoom.feed(0, 0, 2.0) == 0
+
+
+def test_direction_change_and_idle_discard_partial_input():
+    zoom = fs.WheelZoom()
+    assert zoom.feed(90, 0, 1.0) == 0
+    assert zoom.feed(-60, 0, 1.01) == 0
+    assert zoom.feed(-60, 0, 1.02) == -1
+    assert zoom.feed(60, 0, 2.0) == 0
+    assert zoom.feed(60, 0, 3.0) == 0
+
+
+def test_missing_settings_use_previous_default_font():
+    app()
+    settings = fs.FontSettings()
+    expected = fs.default_font()
+    assert settings.load_problems == ()
+    assert settings.font().family() == expected.family()
+    assert settings.point_size() == expected.pointSize()
+    assert not config_file().exists()
+
+
+def test_save_and_reload_all_supported_attributes():
+    app()
+    settings = fs.FontSettings()
+    font = settings.font()
+    font.setFamily("Gavi Test Family")
+    font.setPointSize(17)
+    font.setWeight(QFont.Weight.Bold)
+    font.setItalic(True)
+    assert settings.set_font(font)
+    assert settings.flush()
+    restarted = fs.FontSettings()
+    loaded = restarted.font()
+    assert (loaded.family(), loaded.pointSize(), loaded.weight(), loaded.italic()) == (
+        "Gavi Test Family", 17, QFont.Weight.Bold, True)
+    text = config_file().read_text(encoding="utf-8")
+    for key in ("font_family", "font_size", "font_weight", "font_italic"):
+        assert key in text
+
+
+def test_changes_are_saved_after_a_delay_not_per_step():
+    app()
+    settings = fs.FontSettings()
+    settings.step_size(1)
+    settings.step_size(1)
+    assert not config_file().exists()
+    assert settings.flush()
+    assert fs.FontSettings().point_size() == fs.default_font().pointSize() + 2
+
+
+def test_invalid_values_fall_back_per_field():
+    app()
+    write_config("[font]\nfont_family=Gavi Test Family\nfont_size=abc\n"
+                 "font_weight=heavy\nfont_italic=maybe\n")
+    settings = fs.FontSettings()
+    default = fs.default_font()
+    assert settings.font().family() == "Gavi Test Family"
+    assert settings.point_size() == default.pointSize()
+    assert settings.font().weight() == default.weight()
+    assert settings.font().italic() == default.italic()
+    assert set(settings.load_problems) == {"font_size", "font_weight", "font_italic"}
+
+
+def test_out_of_range_and_non_finite_sizes_use_default():
+    app()
+    for value in ("500", "1", "nan", "1e999", "-12"):
+        write_config(f"[font]\nfont_size={value}\n")
+        settings = fs.FontSettings()
+        assert settings.point_size() == fs.default_font().pointSize(), value
+        assert settings.load_problems == ("font_size",)
+
+
+def test_unquoted_comma_family_is_rejected():
+    app()
+    write_config("[font]\nfont_family=Courier, New\nfont_size=12\n")
+    settings = fs.FontSettings()
+    assert settings.font().family() == fs.default_font().family()
+    assert settings.point_size() == 12
+
+
+def test_unparseable_file_uses_defaults_and_is_repaired_on_save():
+    app()
+    path = config_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(range(256)) * 4 + b"\n[font\nfont_size=40\n")
+    settings = fs.FontSettings()
+    assert settings.load_problems == ("settings",)
+    assert settings.point_size() == fs.default_font().pointSize()
+    assert settings.step_size(3)
+    assert settings.flush()
+    repaired = fs.FontSettings()
+    assert repaired.load_problems == ()
+    assert repaired.point_size() == fs.default_font().pointSize() + 3
+
+
+def test_unwritable_settings_report_error_and_keep_font():
+    app()
+    config_file().mkdir(parents=True)
+    settings = fs.FontSettings()
+    assert settings.step_size(1)
+    assert not settings.flush()
+    assert settings.last_save_error == settings.settings_path()
+    assert settings.point_size() == fs.default_font().pointSize() + 1
+
+
+def test_size_is_clamped_and_reset_and_restore_defaults():
+    app()
+    settings = fs.FontSettings()
+    changes = []
+    settings.changed.connect(lambda font: changes.append(font.pointSize()))
+    for _ in range(100):
+        settings.step_size(1)
+    assert settings.point_size() == fs.MAX_POINT_SIZE
+    assert not settings.step_size(1)
+    for _ in range(100):
+        settings.step_size(-1)
+    assert settings.point_size() == fs.MIN_POINT_SIZE
+    assert changes[-1] == fs.MIN_POINT_SIZE
+    font = settings.font()
+    font.setItalic(True)
+    settings.set_font(font)
+    assert settings.reset_size()
+    assert settings.point_size() == fs.default_font().pointSize()
+    assert settings.font().italic()
+    assert settings.restore_defaults()
+    assert not settings.font().italic()
+    assert not settings.restore_defaults()
+
+
+def test_line_numbers_default_on_and_persist():
+    app()
+    settings = fs.FontSettings()
+    changes = []
+    settings.line_numbers_changed.connect(changes.append)
+    assert settings.line_numbers()
+    assert settings.set_line_numbers(False)
+    assert not settings.set_line_numbers(False)
+    assert changes == [False]
+    assert settings.flush()
+    assert "show_line_numbers=false" in config_file().read_text(encoding="utf-8")
+    restarted = fs.FontSettings()
+    assert not restarted.line_numbers()
+    assert restarted.point_size() == fs.default_font().pointSize()
+    # The font dialog's restore defaults resets only the font.
+    restarted.restore_defaults()
+    assert not restarted.line_numbers()
+
+
+def test_invalid_line_number_value_uses_default():
+    app()
+    write_config("[view]\nshow_line_numbers=sometimes\n[font]\nfont_size=14\n")
+    settings = fs.FontSettings()
+    assert settings.line_numbers()
+    assert settings.point_size() == 14
+    assert settings.load_problems == ("show_line_numbers",)
+
+
+def test_default_settings_location_is_per_user_ini(monkeypatch):
+    app()
+    monkeypatch.delenv(fs.CONFIG_DIR_ENV)
+    settings = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                         fs.SETTINGS_ORGANIZATION, fs.SETTINGS_APPLICATION)
+    assert fs.FontSettings._settings().fileName() == settings.fileName()
+    assert settings.fileName().endswith("GaviEditor/GaviEditor.ini")

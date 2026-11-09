@@ -7,7 +7,6 @@ from collections import OrderedDict
 from PySide6.QtCore import QEvent, QPointF, QRect, Qt, Signal
 from PySide6.QtGui import (
     QColor,
-    QFontDatabase,
     QFontInfo,
     QInputMethodEvent,
     QPainter,
@@ -17,6 +16,8 @@ from PySide6.QtGui import (
     QTextLayout,
 )
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication
+
+from .font_settings import current_font, font_settings
 
 
 class EditCanvas(QAbstractScrollArea):
@@ -28,7 +29,7 @@ class EditCanvas(QAbstractScrollArea):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.setFont(current_font())
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_InputMethodEnabled)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
@@ -46,6 +47,7 @@ class EditCanvas(QAbstractScrollArea):
         self._number_layouts = OrderedDict()
         self.document_size = 0
         self.top_line = None
+        self.show_line_numbers = font_settings().line_numbers()
         self.verticalScrollBar().setRange(0, 0)
         self.verticalScrollBar().valueChanged.connect(self._scrollbar_changed)
         self._row_count = 0
@@ -115,10 +117,30 @@ class EditCanvas(QAbstractScrollArea):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._update_horizontal_range()
+        self.update_rows()
+
+    def update_rows(self):
         rows = max(1, self.viewport().height() // max(1, self.fontMetrics().height()))
         if rows != self._row_count:
             self._row_count = rows
             self.rows_changed.emit(rows)
+
+    def apply_font(self, font):
+        """Re-measure the page; the owner calls update_rows() when visible."""
+        if font == self.font():
+            return False
+        bar = self.horizontalScrollBar()
+        old_advance = max(1, self.fontMetrics().horizontalAdvance("0"))
+        old_value = bar.value()
+        self.setFont(font)
+        self._update_horizontal_range()
+        # Keep roughly the same leftmost text column after the width changes.
+        bar.setValue(round(old_value * self.fontMetrics().horizontalAdvance("0") / old_advance))
+        self._wheel_remainder = 0.0
+        self.viewport().update()
+        if self.hasFocus():
+            QApplication.inputMethod().update(Qt.InputMethodQuery.ImCursorRectangle)
+        return True
 
     def _caret_rect(self):
         if self._preedit:
@@ -177,7 +199,19 @@ class EditCanvas(QAbstractScrollArea):
             return row, layout, rect, visible, color
         return None
 
+    def set_line_numbers(self, show):
+        if show == self.show_line_numbers:
+            return False
+        self.show_line_numbers = show
+        self._update_horizontal_range()
+        self.viewport().update()
+        if self.hasFocus():
+            QApplication.inputMethod().update(Qt.InputMethodQuery.ImCursorRectangle)
+        return True
+
     def text_origin(self):
+        if not self.show_line_numbers:
+            return 8
         maximum = (self.top_line or 1) + (len(self.page.lines) if self.page else 0)
         digits = max(6, len(str(maximum)))
         return self.fontMetrics().horizontalAdvance("0" * digits) + 24
@@ -284,7 +318,7 @@ class EditCanvas(QAbstractScrollArea):
                 y = row * height
                 if y > event.rect().bottom():
                     break
-                if labels[row]:
+                if self.show_line_numbers and labels[row]:
                     painter.setPen(self.palette().mid().color())
                     number = self._number_layouts.get(labels[row])
                     if number is None:
@@ -387,6 +421,8 @@ class EditCanvas(QAbstractScrollArea):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event):
+        if font_settings().handle_wheel(event):
+            return
         measured = self.monitor is not None and self.monitor.enabled
         started = time.perf_counter() if measured else 0
         try:

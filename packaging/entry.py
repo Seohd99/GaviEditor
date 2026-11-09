@@ -8,6 +8,7 @@ import gavi_core  # require the bundled native engine at startup
 def main():
     if len(sys.argv) == 2 and sys.argv[1] == "--packaging-smoke-test":
         import ctypes
+        import os
         import tempfile
         import time
         from ctypes import wintypes
@@ -67,6 +68,8 @@ def main():
             del legacy_reader
             path = Path(directory) / "sample.csv"
             path.write_bytes(b"name,value\nold,text\n")
+            # Never read or write the user's font preference from the smoke test.
+            os.environ["GAVI_EDITOR_CONFIG_DIR"] = str(Path(directory) / "config")
             window = EditorWindow()
             window.show()
             window.open_file(str(path))
@@ -86,6 +89,23 @@ def main():
                 pane = window.tabs.currentWidget()
                 wait_for(lambda: pane.viewer.top_line == 1)
                 wait_for(lambda: pane._view_newline_label.text() == "줄바꿈 LF")
+                from gavi_desktop.font_dialog import FontSettingsDialog
+                from gavi_desktop.font_settings import font_settings
+                from PySide6.QtCore import QPoint, QPointF
+                from PySide6.QtGui import QWheelEvent
+
+                fonts = font_settings()
+                default_size = fonts.default_point_size()
+                QApplication.sendEvent(pane.viewer.viewport(), QWheelEvent(
+                    QPointF(5, 5), QPointF(5, 5), QPoint(), QPoint(0, 120), Qt.MouseButton.NoButton,
+                    Qt.KeyboardModifier.ControlModifier, Qt.ScrollPhase.NoScrollPhase, False))
+                if fonts.point_size() != default_size + 1 or pane.viewer.font().pointSize() != default_size + 1:
+                    raise RuntimeError("Packaged Ctrl+wheel font zoom failed")
+                FontSettingsDialog(fonts, window).deleteLater()
+                if not fonts.flush() or not (Path(directory) / "config" / "GaviEditor.ini").is_file():
+                    raise RuntimeError("Packaged font settings were not saved")
+                fonts.reset_size()
+                fonts.flush()
                 pane.start_csv(b",")
                 wait_for(lambda: pane.csv_model is not None and pane.csv_model.rowCount() == 1)
                 table = pane.csv_model

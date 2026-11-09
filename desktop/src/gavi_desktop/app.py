@@ -8,8 +8,8 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
-    QFontDatabase,
     QIcon,
+    QKeySequence,
     QPainter,
     QPixmap,
     QRegion,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 from .documents import DocumentRegistry, RegistrationDeferred
+from .font_settings import current_font, font_settings
 from .model import (
     CachedReader,
     Page,
@@ -110,7 +111,7 @@ class Viewer(QAbstractScrollArea):
     painted = Signal()
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self.setFont(current_font())
         self.lines = ()
         self.offset = 0
         self.next_offset = 0
@@ -131,6 +132,9 @@ class Viewer(QAbstractScrollArea):
         self._number_layouts = OrderedDict()
         self._gutter_cache = None
         self._widths = OrderedDict()
+        self._long_widths = {}
+        self._pending_scroll = None
+        self.show_line_numbers = font_settings().line_numbers()
         self.verticalScrollBar().setRange(0, 0)
         self.verticalScrollBar().valueChanged.connect(self._scroll)
         self.verticalScrollBar().sliderReleased.connect(self._released)
@@ -179,8 +183,7 @@ class Viewer(QAbstractScrollArea):
         self.next_offset, self.truncated = page.next_offset, page.truncated
         self.at_end = page.at_end
         self.sync_scrollbar()
-        width = max((self._line_width(line) for line in self.lines), default=0)
-        self.horizontalScrollBar().setRange(0, max(0, width - self.viewport().width() + self.text_origin() + 8))
+        self._update_horizontal_range()
         shift = self._overlap_shift(old_lines, self.lines)
         height = self._metrics.height()
         if (shift is not None and shift != 0 and not old_truncated and not page.truncated
@@ -196,8 +199,19 @@ class Viewer(QAbstractScrollArea):
             self.viewport().update()
 
     def text_origin(self):
+        if not self.show_line_numbers:
+            return 8
         maximum = (self.top_line or 1) + len(self.lines)
         return self._metrics.horizontalAdvance("0" * max(6, len(str(maximum)))) + 24
+
+    def set_line_numbers(self, show):
+        """Show or hide the gutter; refresh_layout() updates the scroll range."""
+        if show == self.show_line_numbers:
+            return False
+        self.show_line_numbers = show
+        self._gutter_cache = None
+        self.viewport().update()
+        return True
 
     def set_top_line(self, line):
         if self.top_line == line:
@@ -206,11 +220,33 @@ class Viewer(QAbstractScrollArea):
         self.top_line = line
         origin = self.text_origin()
         if old_origin != origin:
-            width = max((self._line_width(item) for item in self.lines), default=0)
-            self.horizontalScrollBar().setRange(0, max(0, width - self.viewport().width() + origin + 8))
+            self._update_horizontal_range()
             self.viewport().update()
         else:
             self.viewport().update(QRect(0, 0, origin - 8, self.viewport().height()))
+
+    def _update_horizontal_range(self):
+        width = max((self._line_width(line) for line in self.lines), default=0)
+        self.horizontalScrollBar().setRange(0, max(0, width - self.viewport().width() + self.text_origin() + 8))
+
+    def apply_font(self, font):
+        """Switch fonts; refresh_layout() re-measures once visible."""
+        if font == self.font():
+            return False
+        if self._pending_scroll is None:
+            self._pending_scroll = (self.horizontalScrollBar().value(), max(1, self._metrics.horizontalAdvance("0")))
+        self.setFont(font)
+        self.wheel_remainder = 0.0
+        self.viewport().update()
+        return True
+
+    def refresh_layout(self):
+        self._update_horizontal_range()
+        if self._pending_scroll is not None:
+            # Keep roughly the same leftmost text column after the width changes.
+            value, advance = self._pending_scroll
+            self._pending_scroll = None
+            self.horizontalScrollBar().setValue(round(value * self._metrics.horizontalAdvance("0") / advance))
 
     def visible_line_labels(self):
         return tuple("…" if self.top_line is None else str(self.top_line + i) for i in range(len(self.lines)))
@@ -256,7 +292,14 @@ class Viewer(QAbstractScrollArea):
 
     def _line_width(self, line):
         if len(line) > 4096:
-            return self._metrics.horizontalAdvance(line)
+            # Measuring a very long line is slow; keep widths only for the
+            # lines on screen so a re-read of the same page reuses them.
+            width = self._long_widths.get(line)
+            if width is None:
+                width = self._metrics.horizontalAdvance(line)
+                self._long_widths = {key: value for key, value in self._long_widths.items() if key in self.lines}
+                self._long_widths[line] = width
+            return width
         if line not in self._widths:
             self._widths[line] = self._metrics.horizontalAdvance(line)
             if len(self._widths) > 512:
@@ -272,6 +315,7 @@ class Viewer(QAbstractScrollArea):
             self._number_layouts.clear()
             self._gutter_cache = None
             self._widths.clear()
+            self._long_widths = {}
 
     def _draw_line(self, painter, x, y, line):
         if len(line) > 4096:
@@ -335,6 +379,8 @@ class Viewer(QAbstractScrollArea):
             self.on_resize()
 
     def wheelEvent(self, event):
+        if font_settings().handle_wheel(event):
+            return
         measured = self.monitor is not None and self.monitor.enabled
         started = time.perf_counter() if measured else 0
         try:
@@ -474,6 +520,58 @@ class Window(QMainWindow):
         self._action(move_menu, "바이트 오프셋…", "Ctrl+G", self.goto_dialog)
         self._action(self.menuBar().addMenu("보기"), "성능 표시", "F12", self.toggle_performance)
         self.statusBar().showMessage("파일을 여세요.")
+        self._font_reflow_pending = False
+        self._layout_pending = False
+        font_settings().changed.connect(self.apply_font)
+        font_settings().line_numbers_changed.connect(self.apply_line_numbers)
+
+    def apply_line_numbers(self, show):
+        """Show or hide line numbers; the line count and file reads are unchanged."""
+        if self._closed:
+            return
+        self.viewer.set_line_numbers(show)
+        if self.edit_canvas is not None:
+            self.edit_canvas.set_line_numbers(show)
+        if self.isVisible():
+            self.viewer.refresh_layout()
+        else:
+            self._layout_pending = True
+
+    def apply_font(self, font):
+        """Apply the display font without reopening or re-indexing the file."""
+        if self._closed:
+            return
+        self.viewer.apply_font(font)
+        if self.edit_canvas is not None:
+            self.edit_canvas.apply_font(font)
+        if self.csv_view is not None:
+            self.csv_view.apply_font(font)
+        # Hidden tabs re-measure and read their bounded viewport when shown.
+        if self.isVisible():
+            self._reflow_font()
+        else:
+            self._font_reflow_pending = True
+
+    def _reflow_font(self):
+        self._font_reflow_pending = False
+        self._layout_pending = False
+        if self._closed:
+            return
+        self.viewer.refresh_layout()
+        if self.edit_canvas is not None:
+            self.edit_canvas.update_rows()
+        elif self.reader is not None and self.viewer.size:
+            # Same path as a resize: keep the first visible offset and read
+            # the new number of visible lines.
+            self._viewer_resized()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._font_reflow_pending:
+            self._reflow_font()
+        elif self._layout_pending:
+            self._layout_pending = False
+            self.viewer.refresh_layout()
 
     def _action(self, menu, name, shortcut, callback):
         action = QAction(name, self)
@@ -1622,7 +1720,23 @@ class EditorWindow(QMainWindow):
         self._action(view_menu, "선택한 셀 전체 보기…", "", lambda: self._call_current("show_csv_cell"))
         self._action(view_menu, "다른 인코딩으로 다시 열기…", "", self.reopen_encoding_current)
         self._action(view_menu, "현재 인코딩으로 다시 열기", "", self.reopen_same_encoding)
+        view_menu.addSeparator()
+        self.line_numbers_action = QAction("줄 번호 표시", self)
+        self.line_numbers_action.setCheckable(True)
+        self.line_numbers_action.setChecked(font_settings().line_numbers())
+        self.line_numbers_action.toggled.connect(font_settings().set_line_numbers)
+        font_settings().line_numbers_changed.connect(self.line_numbers_action.setChecked)
+        view_menu.addAction(self.line_numbers_action)
         self._action(view_menu, "성능 표시", "F12", lambda: self._call_current("toggle_performance"))
+        format_menu = self.menuBar().addMenu("서식")
+        self._action(format_menu, "글꼴 설정…", "", self.show_font_dialog)
+        format_menu.addSeparator()
+        zoom_in = self._action(format_menu, "글자 크게", "", lambda: font_settings().step_size(1))
+        # Ctrl+= is the unshifted '+' key; the keypad plus also matches Ctrl++.
+        zoom_in.setShortcuts([*QKeySequence.keyBindings(QKeySequence.StandardKey.ZoomIn), QKeySequence("Ctrl+=")])
+        zoom_out = self._action(format_menu, "글자 작게", "", lambda: font_settings().step_size(-1))
+        zoom_out.setShortcuts(QKeySequence.keyBindings(QKeySequence.StandardKey.ZoomOut))
+        self._action(format_menu, "기본 글자 크기", "Ctrl+0", font_settings().reset_size)
         tools_menu = self.menuBar().addMenu("도구")
         self._action(tools_menu, "인코딩·줄바꿈 변환 사본 저장…", "", self.export_current)
         self._action(tools_menu, "현재 파일 인코딩·줄바꿈 변환…", "", lambda: self.export_current(True))
@@ -1647,6 +1761,12 @@ class EditorWindow(QMainWindow):
 
     def show_about(self):
         QMessageBox.about(self, "Gavi Editor", "Gavi Editor\n대용량 텍스트 편집기 · Phase 2 개발 중")
+
+    def show_font_dialog(self):
+        from .font_dialog import FontSettingsDialog
+
+        dialog = FontSettingsDialog(font_settings(), self)
+        dialog.exec()
 
     def _call_current(self, method):
         session = self.tabs.currentWidget()

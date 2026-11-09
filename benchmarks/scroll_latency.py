@@ -17,6 +17,8 @@ from measure_reader import peak_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+# Measure with the default editor font, never the user's saved preference.
+os.environ["GAVI_EDITOR_CONFIG_DIR"] = str(Path(tempfile.gettempdir()) / "gavi-scroll-latency-config")
 sys.path.insert(0, str(ROOT / "desktop" / "src"))
 
 

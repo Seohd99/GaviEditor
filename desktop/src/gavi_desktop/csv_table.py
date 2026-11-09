@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .csv_records import MAX_PAGE_ROWS, MAX_RECORD
+from .font_settings import current_font, font_settings
 
 MAX_CACHE_ROWS = 128
 MAX_CACHE_BYTES = 2 * 1024 * 1024
@@ -199,6 +200,18 @@ class CsvTableView(QTableView):
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
         self.pending_lines = 0
         self._wheel_remainder = 0.0
+        self._style_row_height = self.verticalHeader().defaultSectionSize()
+        self.apply_font(current_font())
+
+    def apply_font(self, font):
+        """Use the editor font for cells and fit the row height to it."""
+        self.setFont(font)
+        header = self.verticalHeader()
+        # Keep the style's row height unless the font needs more room.
+        height = max(self._style_row_height, self.fontMetrics().height() + 8)
+        header.setMinimumSectionSize(min(header.minimumSectionSize(), height))
+        header.setDefaultSectionSize(height)
+        self._wheel_remainder = 0.0
 
     def setModel(self, model):
         super().setModel(model)
@@ -214,6 +227,8 @@ class CsvTableView(QTableView):
         self.painted.emit()
 
     def wheelEvent(self, event):
+        if font_settings().handle_wheel(event):
+            return
         pixels = event.pixelDelta().y()
         angle = event.angleDelta().y()
         if pixels:
