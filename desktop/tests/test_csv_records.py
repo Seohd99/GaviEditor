@@ -93,6 +93,9 @@ def test_sparse_index_can_resume_and_remains_bounded():
     rows = model.iter_records(reader, offset=offset, number=number)
     row = next(row for row in rows if row.number == 73)
     assert row.fields[0].value == "row73"
+    index.truncate(73)
+    assert index.records <= 73
+    assert index.checkpoint(index.records) == index.points[-1]
 
 
 def test_serialized_fields_roundtrip_against_python_csv():

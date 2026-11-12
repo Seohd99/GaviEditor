@@ -2,6 +2,8 @@
 
 import re
 
+from .i18n import N_
+
 CHUNK = 64 * 1024
 _UTF16_LE = re.compile(rb"(?=(\r\x00\n\x00|\r\x00|\n\x00))")
 _UTF16_BE = re.compile(rb"(?=(\x00\r\x00\n|\x00\r|\x00\n))")
@@ -77,4 +79,4 @@ class NewlineScanner:
             progress(self.offset, self.size, frozenset(self.kinds))
         self._check(cancelled)
         self.complete = True
-        return "혼합" if len(self.kinds) > 1 else next(iter(self.kinds), "없음")
+        return N_("혼합") if len(self.kinds) > 1 else next(iter(self.kinds), N_("없음"))

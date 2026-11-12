@@ -106,6 +106,18 @@ def main():
                     raise RuntimeError("Packaged font settings were not saved")
                 fonts.reset_size()
                 fonts.flush()
+                from gavi_desktop.i18n import (
+                    install_qt_translations,
+                    remove_qt_translations,
+                )
+                from PySide6.QtWidgets import QDialogButtonBox
+
+                if not install_qt_translations(app, "ko"):
+                    raise RuntimeError("Packaged Korean Qt translations were not found")
+                buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Discard)
+                if buttons.buttons()[0].text() != "저장 안 함":
+                    raise RuntimeError("Packaged Qt button translation mismatch")
+                remove_qt_translations(app)
                 pane.start_csv(b",")
                 wait_for(lambda: pane.csv_model is not None and pane.csv_model.rowCount() == 1)
                 table = pane.csv_model

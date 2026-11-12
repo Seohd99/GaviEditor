@@ -1481,3 +1481,98 @@ def test_newline_scan_discards_stale_revision_after_edit(tmp_path, monkeypatch):
             pane.pool.shutdown(wait=True)
             if pane.edit_controller is not None:
                 pane.edit_controller.wait()
+
+
+def test_escape_key_does_not_insert_control_character(monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.new_document()
+        pane = window.tabs.currentWidget()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        pane.edit_canvas.setFocus()
+        QTest.keyClicks(pane.edit_canvas, "abc")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 3)
+        QTest.keyClick(pane.edit_canvas, Qt.Key.Key_Escape)
+        app.processEvents()
+        wait_for(app, lambda: pane.edit_pending == 0)
+        assert pane.edit_controller._session.document.read(0, 10) == b"abc"
+        assert "\x1b" not in pane.edit_canvas.page.lines[0].text
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_find_replace_dialog_select_all_and_replace_operations(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    path = tmp_path / "replace.txt"
+    path.write_bytes(b"\xef\xbb\xbffoo bar foo\nbaz foo\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        dialog = window.show_find_dialog()
+        assert dialog is not None and dialog.isVisible()
+        dialog.find_edit.setText("foo")
+
+        # Select All in read-only mode highlights matches and reports count.
+        dialog.select_all_button.click()
+        wait_for(app, lambda: pane.viewer.highlight_pattern == "foo")
+        assert "3" in dialog.status_label.text()
+        QTest.keyClick(pane.viewer, Qt.Key.Key_Escape)
+        assert pane.viewer.highlight_pattern == ""
+
+        # Enter edit mode and test Select All + Copy + Escape.
+        pane.begin_edit()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        dialog.select_all_button.click()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.highlight_pattern == "foo")
+        assert "3" in dialog.status_label.text()
+        QApplication.clipboard().setText("")
+        pane._edit_command("copy", None)
+        wait_for(app, lambda: pane.edit_pending == 0 and QApplication.clipboard().text() == "foo\nfoo\nfoo")
+        QTest.keyClick(pane.edit_canvas, Qt.Key.Key_Escape)
+        assert pane.edit_canvas.highlight_pattern == ""
+
+        # Replace one: first click selects the first match (or replaces if already selected),
+        # then replaces and advances to the next match.
+        pane._edit_command("document_home", False)
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 3)
+        dialog.find_next_button.click()
+        wait_for(app, lambda: pane.edit_pending == 0 and (pane.edit_canvas.anchor, pane.edit_canvas.caret) == (3, 6))
+        dialog.replace_edit.setText("QUX")
+        dialog.replace_button.click()
+        wait_for(app, lambda: pane.edit_pending == 0 and (pane.edit_canvas.anchor, pane.edit_canvas.caret) == (11, 14))
+        assert pane.edit_controller._session.document.read(0, 40) == b"\xef\xbb\xbfQUX bar foo\nbaz foo\n"
+
+        # Replace All replaces remaining matches in a single undoable step while preserving UTF-8 BOM.
+        dialog.replace_all_button.click()
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_saving)
+        assert pane.edit_controller._session.document.read(0, 40) == b"\xef\xbb\xbfQUX bar QUX\nbaz QUX\n"
+        assert "2" in dialog.status_label.text()
+
+        # Single undo restores the state right before Replace All; second undo restores original.
+        pane._edit_command("undo", None)
+        wait_for(app, lambda: pane.edit_pending == 0)
+        assert pane.edit_controller._session.document.read(0, 40) == b"\xef\xbb\xbfQUX bar foo\nbaz foo\n"
+        pane._edit_command("undo", None)
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_dirty)
+        assert pane.edit_controller._session.document.read(0, 40) == b"\xef\xbb\xbffoo bar foo\nbaz foo\n"
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()

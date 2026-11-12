@@ -12,6 +12,7 @@ from .csv_records import CsvPageStore, detect_separator
 from .edit_page import previous_display_row, read_edit_page
 from .editing import EditingSession, is_boundary, preferred_newline
 from .encoding import detect_encoding, export_encoded_copy
+from .i18n import N_, error_text, tr
 from .model import ScrollCancelled, read_viewport
 
 _NO_PUBLISH = object()
@@ -34,6 +35,8 @@ class EditController(QObject):
     csv_edit_failed = Signal(str)
     csv_cell_page_ready = Signal(object, object, object)
     search_finished = Signal(object, object)
+    select_all_finished = Signal(str, int, object, object)
+    replace_finished = Signal(int, object, object)
     position_ready = Signal(object, object, object, object)
     viewport_line_ready = Signal(object, object, object)
     newline_ready = Signal(object, object, object)
@@ -76,6 +79,7 @@ class EditController(QObject):
         self._position_pending = None
         self._newline_cache = None
         self._newline_scanner = None
+        self._selected_all_matches = None
         from .position import PositionIndex
 
         self._position_index = PositionIndex()
@@ -179,7 +183,7 @@ class EditController(QObject):
                 _, newline, complete = self._newline_cache
             else:
                 newline, complete = sample_newlines(document, revision, cancellation.is_set)
-                if newline == "혼합":
+                if newline == N_("혼합"):
                     complete = True
                 self._newline_cache = (revision, newline, complete)
             if not cancellation.is_set():
@@ -219,7 +223,7 @@ class EditController(QObject):
             if self._session is not None and result is not _NO_PUBLISH:
                 self._publish(result is not False)
         except Exception as exc:  # noqa: BLE001 - worker errors must reach the UI
-            self.failed.emit(str(exc))
+            self.failed.emit(error_text(exc))
         finally:
             if self._session is not None:
                 self.status.emit(self._session.document.modified, self._session.document.size)
@@ -235,19 +239,19 @@ class EditController(QObject):
             snapshot = None
             try:
                 if self._expected_source is not None and source._fingerprint != self._expected_source:
-                    raise OSError("파일이 열린 뒤 외부에서 변경되었습니다. 다시 여세요.")
+                    raise OSError(tr("파일이 열린 뒤 외부에서 변경되었습니다. 다시 여세요."))
                 guess = detect_encoding(source)
                 if (not self._manual_encoding and guess.confidence == "ambiguous" and
                         guess.encoding != "ascii"):
-                    raise ValueError("인코딩이 모호합니다. 원본 인코딩을 수동으로 선택한 뒤 편집하세요.")
+                    raise ValueError(tr("인코딩이 모호합니다. 원본 인코딩을 수동으로 선택한 뒤 편집하세요."))
                 if self._open_control is None:
-                    raise RuntimeError("인코딩 변환 진행 상태를 사용할 수 없습니다.")
+                    raise RuntimeError(tr("인코딩 변환 진행 상태를 사용할 수 없습니다."))
                 snapshot = prepare_encoded_snapshot(source, self._view_encoding, source_bom=guess.bom,
                                                     cancelled=self._open_control.is_cancelled,
                                                     progress=self._open_control.update)
                 source.close_read()
                 if self._open_control.is_cancelled() or not source.check_unchanged():
-                    raise InterruptedError("편집 준비가 취소되었거나 원본이 변경되었습니다.")
+                    raise InterruptedError(tr("편집 준비가 취소되었거나 원본이 변경되었습니다."))
                 document = EncodedDocument(factory(snapshot.path), source, snapshot)
             except BaseException:
                 source.close_read()
@@ -260,10 +264,10 @@ class EditController(QObject):
         document = factory(path)
         guess = detect_encoding(document)
         if guess.encoding not in ("utf-8", "ascii"):
-            raise ValueError("UTF-8이 아닌 인코딩이 감지되었거나 인코딩을 판별할 수 없어 편집을 열지 않았습니다.")
+            raise ValueError(tr("UTF-8이 아닌 인코딩이 감지되었거나 인코딩을 판별할 수 없어 편집을 열지 않았습니다."))
         if (guess.encoding == "utf-8" and not guess.bom and not self._manual_utf8 and
                 any(candidate in guess.candidates for candidate in ("cp949", "euc-kr"))):
-            raise ValueError("UTF-8과 한국어 인코딩이 모두 가능한 표본이라 편집을 열지 않았습니다.")
+            raise ValueError(tr("UTF-8과 한국어 인코딩이 모두 가능한 표본이라 편집을 열지 않았습니다."))
         self._position_index.skip_bom = bool(guess.bom and guess.encoding == "utf-8")
         self._session = EditingSession(document, start_offset=3 if self._position_index.skip_bom else 0)
         self.encoding_detected.emit(guess)
@@ -446,6 +450,10 @@ class EditController(QObject):
         self._position_cancel.set()
         return self._submit(self._select, anchor, caret, revision)
 
+    def clear_selected_matches(self):
+        with self._lock:
+            self._selected_all_matches = None
+
     def search(self, text):
         self._position_cancel.set()
         with self._lock:
@@ -458,6 +466,7 @@ class EditController(QObject):
         from .search import find_utf8
 
         try:
+            self._selected_all_matches = None
             document = self._session.document
             found = find_utf8(document, text, self._session.selection.bounds[1], cancellation.is_set)
             if cancellation.is_set():
@@ -470,8 +479,149 @@ class EditController(QObject):
         except InterruptedError:
             return _NO_PUBLISH
         except Exception as exc:  # noqa: BLE001 - report search failures to the UI
-            self.search_finished.emit(None, str(exc))
+            self.search_finished.emit(None, error_text(exc))
             return _NO_PUBLISH
+
+    def select_all_matches(self, text):
+        self._position_cancel.set()
+        with self._lock:
+            self._search_cancel.set()
+            self._search_cancel = Event()
+            cancellation = self._search_cancel
+        return self._submit(self._select_all_matches, text, cancellation)
+
+    def _select_all_matches(self, text, cancellation):
+        from .search import count_utf8
+
+        try:
+            document = self._session.document
+            count, first = count_utf8(document, text, self._session.start_offset, cancellation.is_set)
+            if cancellation.is_set():
+                return _NO_PUBLISH
+            if first is not None:
+                self._session.select(*first)
+                self._selected_all_matches = (document.revision, text, count)
+                self._publish(True)
+            else:
+                self._selected_all_matches = None
+            self.select_all_finished.emit(text, count, first, None)
+            return _NO_PUBLISH
+        except InterruptedError:
+            return _NO_PUBLISH
+        except Exception as exc:  # noqa: BLE001 - report search failures to the UI
+            self.select_all_finished.emit(text, 0, None, error_text(exc))
+            return _NO_PUBLISH
+
+    def replace_one(self, find_text, replace_text):
+        self._position_cancel.set()
+        with self._lock:
+            self._search_cancel.set()
+            self._search_cancel = Event()
+            cancellation = self._search_cancel
+            self._scroll_generation += 1
+            self._wheel_lines = 0
+        return self._submit(self._replace_one, find_text, replace_text, cancellation)
+
+    def _replace_one(self, find_text, replace_text, cancellation):
+        from .search import MAX_PATTERN, find_utf8
+
+        try:
+            needle = find_text.encode("utf-8", errors="strict")
+            if not needle or len(needle) > MAX_PATTERN:
+                raise ValueError(tr("검색어는 UTF-8 기준 1~4096바이트여야 합니다."))
+            replacement = replace_text.encode("utf-8", errors="strict")
+            if len(replacement) > MAX_PATTERN:
+                raise ValueError(tr("바꿀 텍스트는 UTF-8 기준 4096바이트 이하여야 합니다."))
+            session = self._session
+            document = session.document
+            self._selected_all_matches = None
+            start, end = session.selection.bounds
+            start = max(session.start_offset, start)
+            if end - start == len(needle) and document.read(start, len(needle)) == needle:
+                target = (start, end)
+            else:
+                target = find_utf8(document, find_text, start, cancellation.is_set)
+                if cancellation.is_set():
+                    return _NO_PUBLISH
+            if target is None:
+                self.replace_finished.emit(0, None, None)
+                return _NO_PUBLISH
+            session.select(*target)
+            warning = session.replace(replace_text)
+            if warning:
+                self.cleanup_warning.emit(warning)
+            next_found = find_utf8(document, find_text, session.selection.bounds[1], cancellation.is_set)
+            if not cancellation.is_set() and next_found is not None:
+                session.select(*next_found)
+            self._publish(True)
+            self.replace_finished.emit(1, next_found, None)
+            return _NO_PUBLISH
+        except InterruptedError:
+            return _NO_PUBLISH
+        except Exception as exc:  # noqa: BLE001 - report replace failures to the UI
+            self.replace_finished.emit(0, None, error_text(exc))
+            return _NO_PUBLISH
+
+    def replace_all(self, find_text, replace_text, conversion_control=None, edit_control=None):
+        self._position_cancel.set()
+        with self._lock:
+            self._search_cancel.set()
+            self._scroll_generation += 1
+            self._wheel_lines = 0
+        return self._submit(self._replace_all, find_text, replace_text, conversion_control, edit_control)
+
+    def _replace_all(self, find_text, replace_text, conversion_control, edit_control):
+        import os
+        import tempfile
+
+        from .encoding import ExportProgress
+        from .search import replace_all_utf8
+
+        if conversion_control is None:
+            conversion_control = ExportProgress()
+        if edit_control is None:
+            try:
+                from gavi_core import SaveControl
+
+                edit_control = SaveControl()
+            except (ImportError, AttributeError):
+                edit_control = None
+        path = None
+        try:
+            self._selected_all_matches = None
+            document = self._session.document
+            revision = document.revision
+            fd, path = tempfile.mkstemp(prefix="gavi-replace-", suffix=".tmp")
+            with os.fdopen(fd, "wb") as output:
+                count = replace_all_utf8(
+                    document, find_text, replace_text, output,
+                    start=self._session.start_offset,
+                    cancelled=conversion_control.is_cancelled,
+                    progress=conversion_control.update,
+                    expected_revision=revision,
+                )
+            if conversion_control.is_cancelled():
+                raise InterruptedError("conversion cancelled")
+            if count == 0:
+                self.replace_finished.emit(0, None, None)
+                return _NO_PUBLISH
+            self._session.replace_all_from_file(path, revision, edit_control)
+            self._top = min(self._top, self._session.document.size)
+            self._publish(True)
+        except InterruptedError:
+            self.replace_finished.emit(0, None, None)
+            return _NO_PUBLISH
+        except Exception as exc:  # noqa: BLE001 - report replace failures to the UI
+            self.replace_finished.emit(0, None, error_text(exc))
+            return _NO_PUBLISH
+        finally:
+            if path is not None:
+                try:
+                    os.unlink(path)
+                except OSError as exc:
+                    self.failed.emit(tr("임시 파일을 삭제하지 못했습니다: {path}: {error}", path=path, error=error_text(exc)))
+        self.replace_finished.emit(count, None, None)
+        return _NO_PUBLISH
 
     def set_rows(self, rows):
         return self._submit(self._set_rows, rows)
@@ -545,7 +695,7 @@ class EditController(QObject):
 
             page = read_cell_page(self._session.document, start, end, cursor, revision)
         except Exception as exc:  # noqa: BLE001 - report worker failures to the dialog
-            self.csv_cell_page_ready.emit(token, None, str(exc))
+            self.csv_cell_page_ready.emit(token, None, error_text(exc))
             return _NO_PUBLISH
         self.csv_cell_page_ready.emit(token, page, None)
         return _NO_PUBLISH
@@ -572,7 +722,7 @@ class EditController(QObject):
                 return _NO_PUBLISH
             page = self._csv_store.page(start, cancelled=cancellation.is_set)
         except Exception as exc:  # noqa: BLE001 - report asynchronous page errors to the model
-            self.csv_page_failed.emit(token, str(exc))
+            self.csv_page_failed.emit(token, error_text(exc))
             return _NO_PUBLISH
         self.csv_page_ready.emit(token, page)
         return _NO_PUBLISH
@@ -580,10 +730,10 @@ class EditController(QObject):
     def _csv_edit(self, row, column, value, revision):
         try:
             if self._csv_store is None or self._session.document.revision != revision:
-                raise ValueError("문서가 변경되어 셀 편집을 적용하지 않았습니다.")
+                raise ValueError(tr("문서가 변경되어 셀 편집을 적용하지 않았습니다."))
             self._csv_store.replace_cell(row, column, value)
         except Exception as exc:  # noqa: BLE001 - report asynchronous edit errors to the model
-            self.csv_edit_failed.emit(str(exc))
+            self.csv_edit_failed.emit(error_text(exc))
             return _NO_PUBLISH
         self.csv_edited.emit(self._session.document.revision)
 
@@ -592,8 +742,9 @@ class EditController(QObject):
         return False
 
     def _select(self, anchor, caret, revision):
+        self._selected_all_matches = None
         if revision != self._session.document.revision:
-            raise ValueError("문서가 변경되어 선택을 적용하지 않았습니다.")
+            raise ValueError(tr("문서가 변경되어 선택을 적용하지 않았습니다."))
         self._session.select(anchor, caret)
 
     def _save(self, path, control, transaction):
@@ -603,7 +754,7 @@ class EditController(QObject):
             else:
                 warning = transaction(self._session.document, path, control)
         except Exception as exc:
-            self.save_finished.emit(path, str(exc))
+            self.save_finished.emit(path, error_text(exc))
             raise
         self.save_finished.emit(path, None)
         if warning:
@@ -620,7 +771,7 @@ class EditController(QObject):
                 self.format_promoted.emit()
             warning = transaction(document, path, target, bom, control)
         except Exception as exc:
-            self.save_finished.emit(path, str(exc))
+            self.save_finished.emit(path, error_text(exc))
             raise
         self.format_changed.emit(target, bom)
         self.save_finished.emit(path, None)
@@ -641,7 +792,7 @@ class EditController(QObject):
                                           cancelled=control.is_cancelled, progress=control.update,
                                           expected_revision=revision)
         except Exception as exc:
-            self.export_finished.emit(path, str(exc))
+            self.export_finished.emit(path, error_text(exc))
             raise
         self.export_finished.emit(path, None)
         if warning:
@@ -667,20 +818,31 @@ class EditController(QObject):
             self._session.replace_all_from_file(path, revision, edit_control)
             self._top = 0
         except Exception as exc:
-            self.export_finished.emit(None, str(exc))
+            self.export_finished.emit(None, error_text(exc))
             raise
         finally:
             if path is not None:
                 try:
                     os.unlink(path)
                 except OSError as exc:
-                    self.failed.emit(f"임시 파일을 삭제하지 못했습니다: {path}: {exc}")
+                    self.failed.emit(tr("임시 파일을 삭제하지 못했습니다: {path}: {error}", path=path, error=error_text(exc)))
         self.export_finished.emit(None, None)
 
     def _command(self, command, value):
         session = self._session
         if session is None:
-            raise RuntimeError("문서를 열지 못했습니다.")
+            raise RuntimeError(tr("문서를 열지 못했습니다."))
+        if (command == "copy" and self._selected_all_matches is not None and
+                self._selected_all_matches[0] == session.document.revision):
+            from .editing import MAX_CLIPBOARD_BYTES
+
+            _, pattern, count = self._selected_all_matches
+            total_bytes = len(pattern.encode("utf-8")) * count + max(0, count - 1)
+            if total_bytes > MAX_CLIPBOARD_BYTES:
+                raise ValueError(tr("클립보드 복사는 64 MiB까지 지원합니다."))
+            self.copied.emit("\n".join([pattern] * count))
+            return _NO_PUBLISH
+        self._selected_all_matches = None
         if command == "ime_replace":
             session.ime_replace(*value)
         elif command == "newline":
@@ -711,4 +873,4 @@ class EditController(QObject):
         elif command in ("copy", "cut"):
             self.copied.emit(getattr(session, command)())
         else:
-            raise ValueError("지원하지 않는 편집 명령입니다.")
+            raise ValueError(tr("지원하지 않는 편집 명령입니다."))

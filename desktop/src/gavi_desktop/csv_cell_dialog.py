@@ -10,13 +10,15 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .i18n import tr
+
 MAX_PAGE_HISTORY = 1024
 
 
 class CsvCellDialog(QDialog):
     def __init__(self, controller, request, field, revision, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("셀 내용 보기")
+        self.setWindowTitle(tr("셀 내용 보기"))
         self.setWindowModality(Qt.WindowModality.WindowModal)
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         self.resize(700, 450)
@@ -33,9 +35,9 @@ class CsvCellDialog(QDialog):
         self.text = QPlainTextEdit(self)
         self.text.setReadOnly(True)
         self.text.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        self.previous = QPushButton("이전", self)
-        self.next = QPushButton("다음", self)
-        close = QPushButton("닫기", self)
+        self.previous = QPushButton(tr("이전"), self)
+        self.next = QPushButton(tr("다음"), self)
+        close = QPushButton(tr("닫기"), self)
         self.previous.clicked.connect(self._previous)
         self.next.clicked.connect(self._next)
         close.clicked.connect(self.close)
@@ -58,9 +60,9 @@ class CsvCellDialog(QDialog):
         self.token = object()
         self.previous.setEnabled(False)
         self.next.setEnabled(False)
-        self.label.setText("셀 내용을 읽는 중…")
+        self.label.setText(tr("셀 내용을 읽는 중…"))
         if not self.request(self.field.start, self.field.end, self.positions[self.index], self.revision, self.token):
-            self.label.setText("셀 읽기 작업을 시작할 수 없습니다.")
+            self.label.setText(tr("셀 읽기 작업을 시작할 수 없습니다."))
 
     @Slot(object, object, object)
     def _received(self, token, page, error):
@@ -72,7 +74,7 @@ class CsvCellDialog(QDialog):
             return
         text, self.next_cursor, done = page
         self.text.setPlainText(text)
-        self.label.setText(f"{self.base + self.index + 1}쪽 | 최대 64 KiB | 이전 {MAX_PAGE_HISTORY - 1}쪽 | 잘못된 UTF-8은 �로 표시")
+        self.label.setText(tr("{page}쪽 | 최대 64 KiB | 이전 {history}쪽 | 잘못된 UTF-8은 �로 표시", page=self.base + self.index + 1, history=MAX_PAGE_HISTORY - 1))
         self.previous.setEnabled(self.index > 0)
         self.next.setEnabled(not done)
 

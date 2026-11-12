@@ -8,9 +8,11 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QObject, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QIcon,
     QKeySequence,
     QPainter,
+    QPalette,
     QPixmap,
     QRegion,
     QStaticText,
@@ -19,16 +21,22 @@ from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
     QFileDialog,
+    QFrame,
     QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
     QProgressDialog,
+    QSplitter,
     QTabWidget,
+    QVBoxLayout,
+    QWidget,
 )
 
 from .documents import DocumentRegistry, RegistrationDeferred
 from .font_settings import current_font, font_settings
+from .i18n import LANGUAGES, N_, RESTART_NOTICE, error_text, tr
+from .i18n import language as ui_language
 from .model import (
     CachedReader,
     Page,
@@ -40,6 +48,7 @@ from .model import (
 from .performance import PerformanceMonitor, PerformanceOverlay
 
 SCROLL_MAX = 1_000_000
+_ORIGINAL_GET_TEXT = QInputDialog.getText
 
 
 class TrackedExecutor(ThreadPoolExecutor):
@@ -64,6 +73,15 @@ class TrackedExecutor(ThreadPoolExecutor):
     def idle(self):
         with self._active_lock:
             return not self._active
+
+
+def _size_text(size):
+    return tr("{size}바이트", size=f"{size:,}")
+
+
+def _newline_text(value):
+    """Status text for a newline kind ("LF", "CRLF", "CR" or an N_ label)."""
+    return tr("줄바꿈 {newline}", newline=tr(value)) if value else tr("줄바꿈 미확인")
 
 
 def file_reader(path, monitor=None):
@@ -102,6 +120,7 @@ class Bridge(QObject):
     page_error = Signal(int, int, str)
     export_done = Signal(object, object, object)
     search_done = Signal(int, int, object, object)
+    select_all_done = Signal(int, int, str, int, object, object)
     line_ready = Signal(int, int, object, object)
     view_newline = Signal(int, object, bool)
     boundary_progress = Signal(int, object)
@@ -134,7 +153,10 @@ class Viewer(QAbstractScrollArea):
         self._widths = OrderedDict()
         self._long_widths = {}
         self._pending_scroll = None
+        self.highlight_pattern = ""
         self.show_line_numbers = font_settings().line_numbers()
+        self.viewport().setMouseTracking(True)
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         self.verticalScrollBar().setRange(0, 0)
         self.verticalScrollBar().valueChanged.connect(self._scroll)
         self.verticalScrollBar().sliderReleased.connect(self._released)
@@ -209,9 +231,18 @@ class Viewer(QAbstractScrollArea):
         if show == self.show_line_numbers:
             return False
         self.show_line_numbers = show
+        if not show:
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         self._gutter_cache = None
         self.viewport().update()
         return True
+
+    def set_highlight_pattern(self, pattern):
+        pattern = pattern or ""
+        if self.highlight_pattern == pattern:
+            return
+        self.highlight_pattern = pattern
+        self.viewport().update()
 
     def set_top_line(self, line):
         if self.top_line == line:
@@ -358,8 +389,17 @@ class Viewer(QAbstractScrollArea):
         painter.setClipRect(text_rect, Qt.ClipOperation.IntersectClip)
         painter.setPen(self.palette().text().color())
         x = origin - self.horizontalScrollBar().value()
+        if self.highlight_pattern:
+            from .edit_canvas import EditCanvas
         for i in range(first, last):
-            self._draw_line(painter, x, i * metrics.height(), self.lines[i])
+            y = i * metrics.height()
+            if self.highlight_pattern:
+                for start_char, end_char in EditCanvas._match_spans(self.lines[i], self.highlight_pattern):
+                    left = x + metrics.horizontalAdvance(self.lines[i][:start_char])
+                    right = x + metrics.horizontalAdvance(self.lines[i][:end_char])
+                    painter.fillRect(QRect(left, y, max(2, right - left), metrics.height()),
+                                     self.palette().highlight())
+            self._draw_line(painter, x, y, self.lines[i])
         painter.restore()
         if measured:
             self.monitor.record('render_ms', (time.perf_counter() - render_started) * 1000)
@@ -367,7 +407,7 @@ class Viewer(QAbstractScrollArea):
         if self.lines:
             self.painted.emit()
         if self.truncated and len(self.lines) * metrics.height() < self.viewport().height():
-            painter.drawText(origin, (len(self.lines) + 1) * metrics.height(), "… (긴 줄 일부)")
+            painter.drawText(origin, (len(self.lines) + 1) * metrics.height(), tr("… (긴 줄 일부)"))
         painter.end()
         if measured:
             self.monitor.record('paint_ms', (time.perf_counter() - started) * 1000)
@@ -377,6 +417,22 @@ class Viewer(QAbstractScrollArea):
         super().resizeEvent(event)
         if self.size:
             self.on_resize()
+
+    def _update_cursor(self, x):
+        shape = Qt.CursorShape.IBeamCursor if x >= self.text_origin() - 8 else Qt.CursorShape.ArrowCursor
+        if self.viewport().cursor().shape() != shape:
+            self.viewport().setCursor(shape)
+
+    def mouseMoveEvent(self, event):
+        self._update_cursor(event.position().x())
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self.highlight_pattern:
+            self.set_highlight_pattern("")
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def wheelEvent(self, event):
         if font_settings().handle_wheel(event):
@@ -411,7 +467,9 @@ class Window(QMainWindow):
     modified_changed = Signal(bool)
     edit_saved = Signal(object, object)
     edit_exported = Signal(object, object)
+    edit_replaced = Signal(int, object, object)
     edit_close_ready = Signal()
+    search_status_changed = Signal(str)
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Gavi Editor")
@@ -442,6 +500,7 @@ class Window(QMainWindow):
         self.bridge.page_error.connect(self._page_error)
         self.bridge.export_done.connect(self._read_export_finished)
         self.bridge.search_done.connect(self._read_search_finished)
+        self.bridge.select_all_done.connect(self._read_select_all_finished)
         self.bridge.line_ready.connect(self._read_line_ready)
         self.bridge.view_newline.connect(self._view_newline_ready)
         self.bridge.boundary_progress.connect(self._boundary_index_progress)
@@ -453,6 +512,7 @@ class Window(QMainWindow):
         self._search_request = 0
         self._search_text = ""
         self._search_next = None
+        self._search_status = None
         self._read_line_cancel = threading.Event()
         self._read_line_request = 0
         self._read_line_running = False
@@ -462,10 +522,10 @@ class Window(QMainWindow):
         self._read_line_timer.setInterval(150)
         self._read_line_timer.timeout.connect(self._start_read_line)
         self._view_newline_stop = threading.Event()
-        self._view_newline_label = QLabel("줄바꿈 확인 중", self)
+        self._view_newline_label = QLabel(tr("줄바꿈 확인 중"), self)
         self.statusBar().addPermanentWidget(self._view_newline_label)
-        self._boundary_label = QLabel("문자 경계 미확인", self)
-        self._boundary_label.setToolTip("긴 줄에서 문자 경계를 확정하지 못해 일부 문자가 다르게 보일 수 있습니다.")
+        self._boundary_label = QLabel(tr("문자 경계 미확인"), self)
+        self._boundary_label.setToolTip(tr("긴 줄에서 문자 경계를 확정하지 못해 일부 문자가 다르게 보일 수 있습니다."))
         self._boundary_label.hide()
         self.statusBar().addPermanentWidget(self._boundary_label)
         self.path = None
@@ -512,14 +572,14 @@ class Window(QMainWindow):
         self._cell_dialog = None
         self._csv_pending = None
         self._csv_generation = 0
-        file_menu = self.menuBar().addMenu("파일")
-        self._action(file_menu, "열기…", "Ctrl+O", self.open_dialog)
-        move_menu = self.menuBar().addMenu("이동")
-        self._action(move_menu, "파일 처음", "Ctrl+Home", lambda: self.seek(0))
-        self._action(move_menu, "파일 끝", "Ctrl+End", lambda: self.seek(self.size))
-        self._action(move_menu, "바이트 오프셋…", "Ctrl+G", self.goto_dialog)
-        self._action(self.menuBar().addMenu("보기"), "성능 표시", "F12", self.toggle_performance)
-        self.statusBar().showMessage("파일을 여세요.")
+        file_menu = self.menuBar().addMenu(tr("파일"))
+        self._action(file_menu, tr("열기…"), "Ctrl+O", self.open_dialog)
+        move_menu = self.menuBar().addMenu(tr("이동"))
+        self._action(move_menu, tr("파일 처음"), "Ctrl+Home", lambda: self.seek(0))
+        self._action(move_menu, tr("파일 끝"), "Ctrl+End", lambda: self.seek(self.size))
+        self._action(move_menu, tr("바이트 오프셋…"), "Ctrl+G", self.goto_dialog)
+        self._action(self.menuBar().addMenu(tr("보기")), tr("성능 표시"), "F12", self.toggle_performance)
+        self.statusBar().showMessage(tr("파일을 여세요."))
         self._font_reflow_pending = False
         self._layout_pending = False
         font_settings().changed.connect(self.apply_font)
@@ -588,7 +648,7 @@ class Window(QMainWindow):
         try:
             from gavi_core import EditableDocument
         except (ImportError, AttributeError):
-            QMessageBox.warning(self, "편집 오류", "편집 엔진을 사용할 수 없습니다.")
+            QMessageBox.warning(self, tr("편집 오류"), tr("편집 엔진을 사용할 수 없습니다."))
             return False
         from .edit_canvas import EditCanvas
         from .edit_controller import EditController
@@ -637,16 +697,19 @@ class Window(QMainWindow):
         canvas.selection_requested.connect(self._edit_select)
         canvas.seek_requested.connect(self._edit_seek)
         canvas.rows_changed.connect(self._edit_rows)
+        canvas.highlight_cleared.connect(self._clear_search_highlight)
         controller.updated.connect(self._edit_updated)
         controller.status.connect(self._edit_status)
         controller.encoding_detected.connect(self._edit_encoding)
         controller.copied.connect(QApplication.clipboard().setText)
         controller.failed.connect(self._edit_error)
-        controller.cleanup_warning.connect(lambda message: QMessageBox.warning(self, "임시 파일 정리", message))
+        controller.cleanup_warning.connect(lambda message: QMessageBox.warning(self, tr("임시 파일 정리"), message))
         controller.settled.connect(self._edit_settled)
         controller.save_finished.connect(self._edit_save_finished)
         controller.export_finished.connect(self._edit_export_finished)
         controller.search_finished.connect(self._edit_search_finished)
+        controller.select_all_finished.connect(self._edit_select_all_finished)
+        controller.replace_finished.connect(self._edit_replace_finished)
         controller.position_ready.connect(self._edit_position_ready)
         controller.viewport_line_ready.connect(self._edit_viewport_line_ready)
         controller.newline_ready.connect(self._edit_newline_ready)
@@ -658,7 +721,7 @@ class Window(QMainWindow):
         controller.csv_edited.connect(self._csv_edited)
         controller.csv_edit_failed.connect(self._csv_edit_failed)
         if open_control is not None:
-            progress = QProgressDialog("편집용 임시 파일 준비 중…", "취소", 0, 1000, self)
+            progress = QProgressDialog(tr("편집용 임시 파일 준비 중…"), tr("취소"), 0, 1000, self)
             progress.setWindowModality(Qt.WindowModality.NonModal)
             progress.setAutoClose(False)
             progress.setAutoReset(False)
@@ -689,7 +752,7 @@ class Window(QMainWindow):
         controller.start()
         canvas.show()
         self._edit_rows(max(1, canvas.viewport().height() // max(1, canvas.fontMetrics().height())))
-        self.statusBar().showMessage("편집 문서 여는 중…")
+        self.statusBar().showMessage(tr("편집 문서 여는 중…"))
         return True
 
     def eventFilter(self, watched, event):
@@ -702,6 +765,10 @@ class Window(QMainWindow):
     def _edit_command(self, command, value):
         if command == "paste":
             value = QApplication.clipboard().text()
+        if command != "copy":
+            self._search_status = None
+            if self.edit_canvas.highlight_pattern:
+                self.edit_canvas.set_highlight_pattern("")
         if self._position_value is None or self._newline_value is None or not self._newline_value[1]:
             self._position_key = None
         if self.edit_canvas.top_line is None:
@@ -710,6 +777,9 @@ class Window(QMainWindow):
             self.edit_pending += 1
 
     def _edit_select(self, anchor, caret, revision):
+        self._search_status = None
+        if self.edit_canvas.highlight_pattern:
+            self.edit_canvas.set_highlight_pattern("")
         if self._position_value is None or self._newline_value is None or not self._newline_value[1]:
             self._position_key = None
         if self.edit_canvas.top_line is None:
@@ -718,6 +788,7 @@ class Window(QMainWindow):
             self.edit_pending += 1
 
     def _edit_seek(self, offset):
+        self._search_status = None
         if self._position_value is None or self._newline_value is None or not self._newline_value[1]:
             self._position_key = None
         if self.edit_canvas.top_line is None:
@@ -786,23 +857,27 @@ class Window(QMainWindow):
     def _render_edit_status(self):
         if self._position_key is None:
             return
-        byte_label = "편집 UTF-8 바이트" if self._edit_converted else "바이트"
+        byte_label = tr("편집 UTF-8 바이트") if self._edit_converted else tr("바이트")
         if self._position_value is None:
-            location = "줄·열 계산 중"
+            location = tr("줄·열 계산 중")
         elif self._position_value[0] is None:
-            location = "줄·열 미확인"
+            location = tr("줄·열 미확인")
         else:
-            location = f"{self._position_value[0]:,}줄 {self._position_value[1]:,}열"
+            location = tr("{line}줄 {column}열", line=f"{self._position_value[0]:,}",
+                          column=f"{self._position_value[1]:,}")
         if self._newline_value is None:
-            newline = "줄바꿈 확인 중"
+            newline = tr("줄바꿈 확인 중")
         else:
             value, complete = self._newline_value
-            newline = f"줄바꿈 {value or '미확인'}" + (" (표본)" if not complete else "")
-        self.statusBar().showMessage(f"{self.size:,} bytes | {self._edit_encoding_label} | {byte_label} {self._position_key[1]:,} | {location} | {newline} | {'수정됨' if self._status_modified else '저장됨'}")
+            newline = _newline_text(value) + (tr(" (표본)") if not complete else "")
+        state = tr("수정됨") if self._status_modified else tr("저장됨")
+        self.statusBar().showMessage(" | ".join((
+            _size_text(self.size), self._edit_encoding_label, f"{byte_label} {self._position_key[1]:,}",
+            location, newline, state, *([self._search_status] if self._search_status else []))))
 
     def _edit_encoding(self, guess):
         manual = bool(self.reader and self.reader.manual_encoding)
-        qualifier = "BOM" if guess.bom else "수동" if manual else "ASCII 표본" if guess.encoding == "ascii" else "추정"
+        qualifier = "BOM" if guess.bom else tr("수동") if manual else tr("ASCII 표본") if guess.encoding == "ascii" else tr("추정")
         self._edit_encoding_label = f"{self._edit_source_encoding.upper()} ({qualifier})"
 
     def _edit_format_promoted(self):
@@ -810,7 +885,7 @@ class Window(QMainWindow):
 
     def _edit_format_changed(self, encoding, bom):
         self._edit_source_encoding = encoding
-        self._edit_encoding_label = f"{encoding.upper()} ({'BOM' if bom else '수동'})"
+        self._edit_encoding_label = f"{encoding.upper()} ({'BOM' if bom else tr('수동')})"
         self._render_edit_status()
 
     def _edit_status(self, modified, size):
@@ -823,7 +898,7 @@ class Window(QMainWindow):
             self._edit_open_failed = True
             self._csv_pending = None
         self.statusBar().showMessage(message)
-        QMessageBox.warning(self, "편집 오류", message)
+        QMessageBox.warning(self, tr("편집 오류"), message)
 
     def _edit_settled(self):
         self.edit_pending = max(0, self.edit_pending - 1)
@@ -842,7 +917,7 @@ class Window(QMainWindow):
             self.viewer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self.viewer.viewport().update()
             self._edit_open_failed = False
-            self.statusBar().showMessage("읽기 전용 | 인코딩을 확인하세요.")
+            self.statusBar().showMessage(tr("읽기 전용 | 인코딩을 확인하세요."))
             self._boundary_label.setVisible(self.viewer.boundary_uncertain)
             self._view_newline_label.show()
             self._view_newline_stop = threading.Event()
@@ -944,7 +1019,7 @@ class Window(QMainWindow):
                               (codecs.BOM_UTF16_BE, "utf-16-be"))
                 signature = next(((marker, name) for marker, name in signatures if prefix.startswith(marker)), None)
                 if signature is not None and signature[1] != source:
-                    raise ValueError("파일의 BOM이 선택한 인코딩과 일치하지 않습니다.")
+                    raise ValueError(tr("파일의 BOM이 선택한 인코딩과 일치하지 않습니다."))
                 if transaction is None:
                     warning = export_encoded_copy(reader, path, target, source=source, source_bom=signature is not None,
                                                   target_bom=bom, newline=newline, cancelled=control.is_cancelled,
@@ -952,7 +1027,7 @@ class Window(QMainWindow):
                 else:
                     warning = transaction(reader, path, target, source, signature is not None, bom, newline, control)
             except Exception as exc:  # noqa: BLE001 - report worker errors to the UI
-                self.bridge.export_done.emit(path, str(exc), None)
+                self.bridge.export_done.emit(path, error_text(exc), None)
                 return
             self.bridge.export_done.emit(path, None, warning)
 
@@ -964,20 +1039,24 @@ class Window(QMainWindow):
         self.edit_pending -= 1
         self.edit_exported.emit(path, error)
         if error is not None:
-            QMessageBox.warning(self, "변환 오류", error)
+            QMessageBox.warning(self, tr("변환 오류"), error)
         elif warning:
-            QMessageBox.warning(self, "임시 파일 정리", warning)
+            QMessageBox.warning(self, tr("임시 파일 정리"), warning)
 
     def search(self, text, repeat=False):
         if self.edit_saving:
             return
         if self.csv_view is not None:
-            QMessageBox.warning(self, "찾기", "텍스트 보기로 전환한 뒤 검색하세요.")
+            QMessageBox.warning(self, tr("찾기"), tr("텍스트 보기로 전환한 뒤 검색하세요."))
             return
         self._search_cancel.set()
         self._search_cancel = threading.Event()
         self._search_request += 1
         self._search_text = text
+        self._search_status = None
+        self.viewer.set_highlight_pattern("")
+        if self.edit_canvas is not None:
+            self.edit_canvas.set_highlight_pattern("")
         if self.edit_controller is not None:
             if self.edit_controller.search(text):
                 self.edit_pending += 1
@@ -987,12 +1066,12 @@ class Window(QMainWindow):
         if self.reader is None:
             return
         if self.reader.view_encoding != "utf-8":
-            QMessageBox.warning(self, "찾기", "현재 텍스트 검색은 UTF-8 읽기와 편집에서 지원합니다.")
+            QMessageBox.warning(self, tr("찾기"), tr("현재 텍스트 검색은 UTF-8 읽기와 편집에서 지원합니다."))
             return
         reader, cancel = self.reader, self._search_cancel
         request, generation = self._search_request, self.generation
         start = self._search_next if repeat and self._search_next is not None else self.viewer.offset
-        self.statusBar().showMessage("검색 중…")
+        self.statusBar().showMessage(tr("검색 중…"))
 
         def run():
             try:
@@ -1002,7 +1081,7 @@ class Window(QMainWindow):
             except InterruptedError:
                 return
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
-                self.bridge.search_done.emit(generation, request, None, str(exc))
+                self.bridge.search_done.emit(generation, request, None, error_text(exc))
                 return
             self.bridge.search_done.emit(generation, request, found, None)
 
@@ -1012,20 +1091,181 @@ class Window(QMainWindow):
         if generation != self.generation or request != self._search_request:
             return
         if error is not None:
-            QMessageBox.warning(self, "찾기 오류", error)
+            QMessageBox.warning(self, tr("찾기 오류"), error)
+            self.search_status_changed.emit(error)
         elif found is None:
             self._search_next = None
-            self.statusBar().showMessage("검색 결과가 없습니다.")
+            message = tr("검색 결과가 없습니다.")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
         else:
             self._search_next = found[1]
             self.seek(found[0])
-            self.statusBar().showMessage(f"검색 결과: 바이트 {found[0]:,}")
+            message = tr("검색 결과: 바이트 {offset}", offset=f"{found[0]:,}")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
 
     def _edit_search_finished(self, found, error):
         if error is not None:
-            QMessageBox.warning(self, "찾기 오류", error)
+            QMessageBox.warning(self, tr("찾기 오류"), error)
+            self.search_status_changed.emit(error)
         elif found is None:
-            self.statusBar().showMessage("검색 결과가 없습니다.")
+            message = tr("검색 결과가 없습니다.")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
+        else:
+            self.search_status_changed.emit(tr("검색 결과: 바이트 {offset}", offset=f"{found[0]:,}"))
+
+    def select_all_matches(self, text):
+        if self.edit_saving:
+            return
+        if self.csv_view is not None:
+            QMessageBox.warning(self, tr("찾기"), tr("텍스트 보기로 전환한 뒤 검색하세요."))
+            return
+        self._search_cancel.set()
+        self._search_cancel = threading.Event()
+        self._search_request += 1
+        self._search_text = text
+        if self.edit_controller is not None:
+            if self.edit_controller.select_all_matches(text):
+                self.edit_pending += 1
+                if self._newline_value is None or not self._newline_value[1]:
+                    self._position_timer.start()
+            return
+        if self.reader is None:
+            return
+        if self.reader.view_encoding != "utf-8":
+            QMessageBox.warning(self, tr("찾기"), tr("현재 텍스트 검색은 UTF-8 읽기와 편집에서 지원합니다."))
+            return
+        reader, cancel = self.reader, self._search_cancel
+        request, generation = self._search_request, self.generation
+        self.statusBar().showMessage(tr("검색 중…"))
+
+        def run():
+            try:
+                from .search import count_utf8
+
+                count, first = count_utf8(reader, text, 0, cancel.is_set)
+            except InterruptedError:
+                return
+            except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
+                self.bridge.select_all_done.emit(generation, request, text, 0, None, error_text(exc))
+                return
+            self.bridge.select_all_done.emit(generation, request, text, count, first, None)
+
+        self.pool.submit(run)
+
+    def _read_select_all_finished(self, generation, request, text, count, first, error):
+        if generation != self.generation or request != self._search_request:
+            return
+        if error is not None:
+            QMessageBox.warning(self, tr("찾기 오류"), error)
+            self.search_status_changed.emit(error)
+        elif count == 0:
+            self.viewer.set_highlight_pattern("")
+            self._search_next = None
+            message = tr("검색 결과가 없습니다.")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
+        else:
+            self.viewer.set_highlight_pattern(text)
+            if first is not None:
+                self._search_next = first[1]
+                self.seek(first[0])
+            message = tr("모두 선택: {count}개 일치", count=f"{count:,}")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
+
+    def _edit_select_all_finished(self, text, count, _first, error):
+        if error is not None:
+            QMessageBox.warning(self, tr("찾기 오류"), error)
+            self.search_status_changed.emit(error)
+        elif count == 0:
+            if self.edit_canvas is not None:
+                self.edit_canvas.set_highlight_pattern("")
+            self._search_status = None
+            message = tr("검색 결과가 없습니다.")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
+        else:
+            if self.edit_canvas is not None:
+                self.edit_canvas.set_highlight_pattern(text)
+            message = tr("모두 선택: {count}개 일치", count=f"{count:,}")
+            self._search_status = message
+            self._render_edit_status()
+            self.search_status_changed.emit(message)
+
+    def _clear_search_highlight(self):
+        self._search_status = None
+        if self.edit_controller is not None:
+            self.edit_controller.clear_selected_matches()
+            self._render_edit_status()
+
+    def replace_one(self, find_text, replace_text):
+        if self.edit_saving:
+            return False
+        if self.csv_view is not None:
+            QMessageBox.warning(self, tr("바꾸기"), tr("텍스트 보기로 전환한 뒤 검색하세요."))
+            return False
+        if self.edit_controller is None:
+            QMessageBox.warning(self, tr("바꾸기"), tr("편집 모드(Ctrl+E)에서 바꾸기를 사용할 수 있습니다."))
+            return False
+        self._search_text = find_text
+        self._search_status = None
+        if self.edit_canvas is not None:
+            self.edit_canvas.set_highlight_pattern("")
+        if self.edit_controller.replace_one(find_text, replace_text):
+            self.edit_pending += 1
+            if self._newline_value is None or not self._newline_value[1]:
+                self._position_timer.start()
+            return True
+        return False
+
+    def replace_all(self, find_text, replace_text, conversion_control=None, edit_control=None):
+        if self.edit_saving:
+            return False
+        if self.csv_view is not None:
+            QMessageBox.warning(self, tr("바꾸기"), tr("텍스트 보기로 전환한 뒤 검색하세요."))
+            return False
+        if self.edit_controller is None:
+            QMessageBox.warning(self, tr("바꾸기"), tr("편집 모드(Ctrl+E)에서 바꾸기를 사용할 수 있습니다."))
+            return False
+        self._search_text = find_text
+        self._search_status = None
+        if self.edit_canvas is not None:
+            self.edit_canvas.set_highlight_pattern("")
+        if self.edit_controller.replace_all(find_text, replace_text, conversion_control, edit_control):
+            self.edit_pending += 1
+            self.edit_saving = True
+            self.edit_canvas.setEnabled(False)
+            if self._newline_value is None or not self._newline_value[1]:
+                self._position_timer.start()
+            return True
+        return False
+
+    def _edit_replace_finished(self, count, next_found, error):
+        if self.edit_saving:
+            self.edit_saving = False
+            if self.edit_canvas is not None:
+                self.edit_canvas.setEnabled(True)
+                if self.isVisible() and self.csv_view is None:
+                    self.edit_canvas.setFocus()
+        self.edit_replaced.emit(count, next_found, error)
+        if error is not None:
+            QMessageBox.warning(self, tr("바꾸기 오류"), error)
+            self.search_status_changed.emit(error)
+        elif count == 0 and next_found is None:
+            self._search_status = None
+            message = tr("검색 결과가 없습니다.")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
+        elif count > 0:
+            message = tr("{count}개 바꿈", count=f"{count:,}")
+            self._search_status = message
+            self._render_edit_status()
+            self.search_status_changed.emit(message)
+        elif next_found is not None:
+            self.search_status_changed.emit(tr("검색 결과: 바이트 {offset}", offset=f"{next_found[0]:,}"))
 
     def background_idle(self):
         return (self.pool.idle() and (self.edit_controller is None or self.edit_controller.idle()) and
@@ -1034,7 +1274,7 @@ class Window(QMainWindow):
     def start_csv(self, separator):
         if self.edit_controller is None:
             if self.path is not None and self.reader is None:
-                QMessageBox.warning(self, "표 보기", "파일 열기가 끝난 뒤 다시 시도하세요.")
+                QMessageBox.warning(self, tr("표 보기"), tr("파일 열기가 끝난 뒤 다시 시도하세요."))
                 return
             self._csv_pending = separator
             if not self.begin_edit():
@@ -1060,8 +1300,8 @@ class Window(QMainWindow):
         view.setModel(model)
         model.request_page.connect(self._csv_request_page)
         model.request_edit.connect(self._csv_request_edit)
-        model.error.connect(lambda message: QMessageBox.warning(self, "표 오류", message))
-        view.copy_error.connect(lambda message: QMessageBox.warning(self, "복사 오류", message))
+        model.error.connect(lambda message: QMessageBox.warning(self, tr("표 오류"), message))
+        view.copy_error.connect(lambda message: QMessageBox.warning(self, tr("복사 오류"), message))
         self.csv_model, self.csv_view = model, view
         self.edit_canvas.hide()
         view.show()
@@ -1076,19 +1316,19 @@ class Window(QMainWindow):
             self._cell_dialog.raise_()
             return
         if not self.csv_view.commit_editor() or self.csv_model.editing:
-            QMessageBox.warning(self, "셀 내용", "셀 편집이 끝난 뒤 다시 시도하세요.")
+            QMessageBox.warning(self, tr("셀 내용"), tr("셀 편집이 끝난 뒤 다시 시도하세요."))
             return
         index = self.csv_view.currentIndex()
         if not index.isValid():
-            QMessageBox.warning(self, "셀 내용", "셀을 선택하세요.")
+            QMessageBox.warning(self, tr("셀 내용"), tr("셀을 선택하세요."))
             return
-        record = self.csv_model.cache.get(index.row())
+        record = None if index.row() in self.csv_model.stale else self.csv_model.cache.get(index.row())
         if record is None:
             self.csv_model.data(index)
-            QMessageBox.warning(self, "셀 내용", "셀을 불러온 뒤 다시 시도하세요.")
+            QMessageBox.warning(self, tr("셀 내용"), tr("셀을 불러온 뒤 다시 시도하세요."))
             return
         if index.column() >= len(record.fields):
-            QMessageBox.warning(self, "셀 내용", "이 행에 해당 셀이 없습니다.")
+            QMessageBox.warning(self, tr("셀 내용"), tr("이 행에 해당 셀이 없습니다."))
             return
         from .csv_cell_dialog import CsvCellDialog
 
@@ -1108,7 +1348,7 @@ class Window(QMainWindow):
         self._csv_pending = None
         if self.csv_view is not None:
             if not self.csv_view.commit_editor():
-                QMessageBox.warning(self, "표 편집", "셀 편집을 완료한 뒤 다시 시도하세요.")
+                QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 다시 시도하세요."))
                 return False
             self.edit_controller.csv_cancel()
             self._csv_generation += 1
@@ -1122,7 +1362,7 @@ class Window(QMainWindow):
 
     def _csv_ready(self, generation, separator):
         if self.csv_model is not None and self.csv_model.generation == generation:
-            self.statusBar().showMessage("CSV 표 | 구분자: " + ("탭" if separator == b"\t" else "쉼표"))
+            self.statusBar().showMessage(tr("CSV 표 | 구분자: ") + (tr("탭") if separator == b"\t" else tr("쉼표")))
             self.csv_model.fetchMore()
 
     def _csv_request_page(self, start, token):
@@ -1149,16 +1389,16 @@ class Window(QMainWindow):
         if self.csv_model is not None:
             self.csv_model.edit_failed(message)
         else:
-            QMessageBox.warning(self, "표 편집 오류", message)
+            QMessageBox.warning(self, tr("표 편집 오류"), message)
 
     def open_dialog(self):
-        path, _ = QFileDialog.getOpenFileName(self, "파일 열기")
+        path, _ = QFileDialog.getOpenFileName(self, tr("파일 열기"))
         if path:
             self.open_file(path)
 
     def toggle_performance(self):
         if self.csv_view is not None:
-            self.statusBar().showMessage("표 모드의 성능 표시는 아직 지원하지 않습니다.")
+            self.statusBar().showMessage(tr("표 모드의 성능 표시는 아직 지원하지 않습니다."))
             return
         self.viewer._last_paint = None
         if self.edit_canvas is not None:
@@ -1206,8 +1446,10 @@ class Window(QMainWindow):
         if paths and all(paths):
             event.acceptProposedAction()
             if owner is not self and isinstance(owner, EditorWindow):
+                # A drop on a split pane opens the files in that pane.
+                tabs = owner.tabs_of(self)
                 for path in paths:
-                    owner.open_file(path)
+                    owner.open_file(path, tabs)
             else:
                 self.open_file(paths[0])
         else:
@@ -1218,7 +1460,7 @@ class Window(QMainWindow):
         self._search_cancel.set()
         self._view_newline_stop.set()
         self._view_newline_stop = threading.Event()
-        self._view_newline_label.setText("줄바꿈 확인 중")
+        self._view_newline_label.setText(tr("줄바꿈 확인 중"))
         self._view_newline_label.show()
         self._boundary_label.hide()
         self._read_line_cancel.set()
@@ -1226,6 +1468,8 @@ class Window(QMainWindow):
         self._read_line_request += 1
         self._read_line_pending = False
         self._search_next = None
+        self._search_status = None
+        self.viewer.set_highlight_pattern("")
         self._cancel_index()
         self.stop = threading.Event()
         self.generation += 1
@@ -1250,7 +1494,7 @@ class Window(QMainWindow):
         self._first_page_hidden = None
         self._index_complete_status = None
         self.checkpoints = []
-        self.statusBar().showMessage("파일 여는 중…")
+        self.statusBar().showMessage(tr("파일 여는 중…"))
 
         def run():
             try:
@@ -1266,19 +1510,19 @@ class Window(QMainWindow):
                 reader = file_reader(path, self.performance)
                 guess = detect_encoding(reader)
                 if fingerprint is not None and _fingerprint(Path(path).stat()) != fingerprint:
-                    raise OSError("파일을 여는 동안 외부에서 변경되었습니다.")
+                    raise OSError(tr("파일을 여는 동안 외부에서 변경되었습니다."))
                 if encoding is not None:
-                    selected, certainty = encoding, "수동"
+                    selected, certainty = encoding, tr("수동")
                 elif guess.encoding in ("ascii", "utf-8"):
                     selected = "utf-8"
-                    certainty = "BOM" if guess.bom else "ASCII 표본" if guess.encoding == "ascii" else "추정·모호" if guess.confidence == "ambiguous" else "추정"
+                    certainty = "BOM" if guess.bom else tr("ASCII 표본") if guess.encoding == "ascii" else tr("추정·모호") if guess.confidence == "ambiguous" else tr("추정")
                 elif guess.encoding in ("utf-16-le", "utf-16-be", "cp949", "euc-kr"):
-                    selected, certainty = guess.encoding, "BOM" if guess.bom else "추정"
+                    selected, certainty = guess.encoding, "BOM" if guess.bom else tr("추정")
                     if guess.confidence == "ambiguous" and "cp949" in guess.candidates:
                         selected = "cp949"
-                        certainty = "추정·EUC-KR 가능"
+                        certainty = tr("추정·EUC-KR 가능")
                 else:
-                    selected, certainty = "utf-8", "판별 불가"
+                    selected, certainty = "utf-8", tr("판별 불가")
                 reader.view_encoding = selected
                 reader.manual_utf8 = encoding == "utf-8"
                 reader.manual_encoding = encoding is not None
@@ -1286,7 +1530,7 @@ class Window(QMainWindow):
                 reader.encoding_label = f"{selected.upper()} ({certainty})"
                 self.bridge.opened.emit(generation, str(path), reader)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
-                self.bridge.error.emit(generation, str(exc))
+                self.bridge.error.emit(generation, error_text(exc))
         self.pool.submit(run)
 
     def _opened(self, generation, path, reader):
@@ -1305,7 +1549,7 @@ class Window(QMainWindow):
                 reader.start_indexing()
                 self.index_timer.start()
             except Exception as exc:  # noqa: BLE001 - report native indexing failures
-                self._error(generation, f'Index error: {exc}')
+                self._error(generation, tr("인덱싱 오류: {error}", error=error_text(exc)))
             return
         stop = self.stop
         view_encoding = reader.view_encoding
@@ -1321,7 +1565,7 @@ class Window(QMainWindow):
                 if not stop.is_set():
                     self.bridge.indexed.emit(generation, result, None)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
-                self.bridge.error.emit(generation, f"인덱싱 오류: {exc}")
+                self.bridge.error.emit(generation, tr("인덱싱 오류: {error}", error=error_text(exc)))
         self.pool.submit(index)
 
     def _start_boundary_index(self, generation, reader, stop):
@@ -1369,7 +1613,7 @@ class Window(QMainWindow):
                 nonlocal last
                 if kinds != last:
                     last = kinds
-                    label = "혼합" if len(kinds) > 1 else next(iter(kinds), None)
+                    label = N_("혼합") if len(kinds) > 1 else next(iter(kinds), None)
                     self.bridge.view_newline.emit(generation, label, len(kinds) > 1)
 
             try:
@@ -1388,8 +1632,7 @@ class Window(QMainWindow):
     def _view_newline_ready(self, generation, newline, complete):
         if generation != self.generation or self.edit_controller is not None:
             return
-        text = f"줄바꿈 {newline}" if newline else "줄바꿈 미확인"
-        self._view_newline_label.setText(text + (" (확인 중)" if not complete else ""))
+        self._view_newline_label.setText(_newline_text(newline) + (tr(" (확인 중)") if not complete else ""))
 
     def seek(self, offset):
         if self.path is None:
@@ -1433,14 +1676,14 @@ class Window(QMainWindow):
                 page = _read_viewport(reader, offset, count)
                 self.bridge.seek_done.emit(generation, request, page, None)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
-                self.bridge.seek_done.emit(generation, request, None, str(exc))
+                self.bridge.seek_done.emit(generation, request, None, error_text(exc))
         self.pending_read = self.pool.submit(read)
 
     def _seek_done(self, generation, request, page, error):
         self._seek_running = False
         if generation == self.generation and request == self.request:
             if error is not None:
-                self._error(generation, f"읽기 오류: {error}")
+                self._error(generation, tr("읽기 오류: {error}", error=error))
             else:
                 self._page(generation, request, page, None)
         if self._pending_seek is not None:
@@ -1481,7 +1724,7 @@ class Window(QMainWindow):
             except ScrollCancelled:
                 return
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
-                self.bridge.page_error.emit(generation, request, f"읽기 오류: {exc}")
+                self.bridge.page_error.emit(generation, request, tr("읽기 오류: {error}", error=error_text(exc)))
         self.pending_read = self.pool.submit(read)
 
     def _page(self, generation, request, page, _):
@@ -1565,10 +1808,12 @@ class Window(QMainWindow):
             if self._index_complete_status is not None:
                 self.statusBar().showMessage(self._index_complete_status)
             elif self._first_page_hidden:
-                self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | 인덱싱 중")
+                self.statusBar().showMessage(" | ".join((_size_text(self.size), self._encoding_label, tr("인덱싱 중"))))
             else:
                 elapsed = (time.perf_counter() - self.open_started) * 1000
-                self.statusBar().showMessage(f"{self.size:,} bytes | {self._encoding_label} | 첫 화면 {elapsed:.1f} ms | 인덱싱 중")
+                self.statusBar().showMessage(" | ".join((
+                    _size_text(self.size), self._encoding_label,
+                    tr("첫 화면 {elapsed} ms", elapsed=f"{elapsed:.1f}"), tr("인덱싱 중"))))
 
     def _cancel_index(self):
         self.stop.set()
@@ -1584,27 +1829,33 @@ class Window(QMainWindow):
                 self._schedule_read_line()
             if state['error']:
                 self.index_timer.stop()
-                self._error(self.generation, f"Index error: {state['error']}")
+                self._error(self.generation, tr("인덱싱 오류: {error}", error=error_text(state['error'])))
             elif state['complete']:
                 self.index_timer.stop()
-                self._index_complete_status = f"{self.size:,} bytes | {self._encoding_label} | {state['lines']:,} lines indexed"
+                self._index_complete_status = self._indexed_text(state['lines'])
                 self.statusBar().showMessage(self._index_complete_status)
             else:
                 self._progress(self.generation, state['scanned_bytes'], self.size)
         except Exception as exc:  # noqa: BLE001 - stop polling and report native failures
             self.index_timer.stop()
-            self._error(self.generation, f"Index error: {exc}")
+            self._error(self.generation, tr("인덱싱 오류: {error}", error=error_text(exc)))
+
+    def _indexed_text(self, lines):
+        return " | ".join((_size_text(self.size), self._encoding_label,
+                           tr("{lines}줄 인덱싱 완료", lines=f"{lines:,}")))
 
     def _progress(self, generation, done, total):
         if generation == self.generation and self.first_page:
-            self.statusBar().showMessage(f"{total:,} bytes | {self._encoding_label} | 인덱싱 {done * 100 // max(1, total)}%")
+            self.statusBar().showMessage(" | ".join((
+                _size_text(total), self._encoding_label,
+                tr("인덱싱 {percent}%", percent=done * 100 // max(1, total)))))
 
     def _indexed(self, generation, result, _):
         if generation == self.generation:
             self.checkpoints, lines = result
             if self.viewer.lines and self.viewer.top_line is None:
                 self._schedule_read_line()
-            self._index_complete_status = f"{self.size:,} bytes | {self._encoding_label} | {lines:,}줄 인덱싱 완료"
+            self._index_complete_status = self._indexed_text(lines)
             self.statusBar().showMessage(self._index_complete_status)
 
     def _error(self, generation, message):
@@ -1613,14 +1864,14 @@ class Window(QMainWindow):
             self.pending_lines = 0
             self.stop.set()
             self.statusBar().showMessage(message)
-            QMessageBox.warning(self, "파일 오류", message)
+            QMessageBox.warning(self, tr("파일 오류"), message)
             if self.reader is None:
                 self.open_failed.emit()
 
     def goto_dialog(self):
         if self.path is None:
             return
-        value, ok = QInputDialog.getText(self, "바이트 이동", f"0 ~ {self.size:,}")
+        value, ok = QInputDialog.getText(self, tr("바이트 이동"), f"0 ~ {self.size:,}")
         if ok:
             try:
                 offset = int(value.strip())
@@ -1631,7 +1882,7 @@ class Window(QMainWindow):
                 else:
                     self.seek(offset)
             except ValueError:
-                QMessageBox.warning(self, "입력 오류", "파일 범위 내의 정수 오프셋을 입력하세요.")
+                QMessageBox.warning(self, tr("입력 오류"), tr("파일 범위 내의 정수 오프셋을 입력하세요."))
 
     def closeEvent(self, event):
         self._closed = True
@@ -1665,7 +1916,7 @@ class Workspace:
 class EditorWindow(QMainWindow):
     """Own independent viewer sessions until their background workers stop."""
 
-    registered = Signal(object, bool, object)
+    registered = Signal(object, bool, object, object)
     save_target_prepared = Signal(object)
 
     def __init__(self, workspace=None):
@@ -1682,75 +1933,133 @@ class EditorWindow(QMainWindow):
         self._sessions = self.workspace.sessions
         self._retired = []
         self._closing = False
-        self.tabs = QTabWidget(self)
-        self.tabs.setMovable(True)
-        self.tabs.setTabsClosable(True)
-        self.tabs.tabCloseRequested.connect(self.close_tab)
-        self.tabs.tabBarDoubleClicked.connect(self.close_tab)
-        self.setCentralWidget(self.tabs)
+        self._find_dialog = None
+        # Split view: ``tabs`` is the primary (left) pane and ``split_tabs``
+        # the right pane shown only in split mode. Each session lives in
+        # exactly one pane; panes only move widgets and never reopen files.
+        self._split = False
+        self._pane_parts = {}
+        self._dragged_session = None
+        self._drag_start = None
+        self._drag_badge = QLabel(self)
+        self._drag_badge.setObjectName("tabDragBadge")
+        self._drag_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drag_badge.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Plain)
+        self._drag_badge.setLineWidth(1)
+        self._drag_badge.setMargin(4)
+        self._drag_badge.setAutoFillBackground(True)
+        self._drag_badge.setBackgroundRole(QPalette.ColorRole.ToolTipBase)
+        self._drag_badge.setForegroundRole(QPalette.ColorRole.ToolTipText)
+        self._drag_badge.hide()
+        self._drop_indicator = QFrame(self)
+        self._drop_indicator.setObjectName("tabDropIndicator")
+        self._drop_indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drop_indicator.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Plain)
+        self._drop_indicator.setLineWidth(2)
+        self._drop_indicator.setForegroundRole(QPalette.ColorRole.Highlight)
+        self._drop_indicator.hide()
+        self.tabs = self._new_tabs()
+        self.split_tabs = self._new_tabs()
+        self._active_tabs = self.tabs
+        self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter.setChildrenCollapsible(False)
+        for index, tabs in enumerate((self.tabs, self.split_tabs)):
+            self.splitter.addWidget(self._pane_frame(tabs))
+            self.splitter.setStretchFactor(index, 1)
+        self._pane_parts[self.split_tabs][0].hide()
+        self.setCentralWidget(self.splitter)
+        self._update_panes()
+        QApplication.instance().focusChanged.connect(self._focus_changed)
+        self._focus_connected = True
         self.registered.connect(self._registered)
         self.save_target_prepared.connect(self._save_target_ready)
         self._cleanup_timer = QTimer(self)
         self._cleanup_timer.setInterval(200)
         self._cleanup_timer.timeout.connect(self._cleanup_retired)
-        file_menu = self.menuBar().addMenu("파일")
-        new_action = self._action(file_menu, "새 문서", "Ctrl+N", self.new_document)
-        open_action = self._action(file_menu, "열기…", "Ctrl+O", self.open_dialog)
-        save_action = self._action(file_menu, "저장", "Ctrl+S", lambda: self.save_current(False))
-        self._action(file_menu, "다른 이름으로 저장…", "Ctrl+Shift+S", lambda: self.save_current(True))
-        self._action(file_menu, "다른 인코딩으로 사본 저장…", "", self.export_current)
-        self._action(file_menu, "새 창", "Ctrl+Shift+N", self.new_window)
-        self._action(file_menu, "현재 탭 닫기", "Ctrl+W", lambda: self.close_tab(self.tabs.currentIndex()))
-        edit_menu = self.menuBar().addMenu("편집")
-        self._action(edit_menu, "편집 시작", "Ctrl+E", self.start_edit_current)
-        undo_action = self._action(edit_menu, "실행 취소", "Ctrl+Z", lambda: self._edit_current("undo"))
-        redo_action = self._action(edit_menu, "다시 실행", "Ctrl+Y", lambda: self._edit_current("redo"))
-        search_menu = self.menuBar().addMenu("검색")
-        self._action(search_menu, "찾기…", "Ctrl+F", self.find_current)
-        self._action(search_menu, "다음 찾기", "F3", self.find_next)
-        move_menu = self.menuBar().addMenu("이동")
-        self._action(move_menu, "파일 처음", "Ctrl+Home", lambda: self._seek_current(0))
-        self._action(move_menu, "파일 끝", "Ctrl+End", lambda: self._seek_current(None))
-        self._action(move_menu, "바이트 오프셋…", "Ctrl+G", lambda: self._call_current("goto_dialog"))
-        view_menu = self.menuBar().addMenu("보기")
-        text_action = self._action(view_menu, "텍스트 보기", "", lambda: self._call_current("show_text"))
-        table_action = self._action(view_menu, "표 보기 (구분자 자동 감지)", "", lambda: self._table_current(b"auto"))
-        self._action(view_menu, "CSV 표 보기", "", lambda: self._table_current(b","))
-        self._action(view_menu, "TSV 표 보기", "", lambda: self._table_current(b"\t"))
-        self._action(view_menu, "선택한 셀 전체 보기…", "", lambda: self._call_current("show_csv_cell"))
-        self._action(view_menu, "다른 인코딩으로 다시 열기…", "", self.reopen_encoding_current)
-        self._action(view_menu, "현재 인코딩으로 다시 열기", "", self.reopen_same_encoding)
+        file_menu = self.menuBar().addMenu(tr("파일"))
+        new_action = self._action(file_menu, tr("새 문서"), "Ctrl+N", self.new_document)
+        open_action = self._action(file_menu, tr("열기…"), "Ctrl+O", self.open_dialog)
+        save_action = self._action(file_menu, tr("저장"), "Ctrl+S", lambda: self.save_current(False))
+        self._action(file_menu, tr("다른 이름으로 저장…"), "Ctrl+Shift+S", lambda: self.save_current(True))
+        self._action(file_menu, tr("다른 인코딩으로 사본 저장…"), "", self.export_current)
+        self._action(file_menu, tr("새 창"), "Ctrl+Shift+N", self.new_window)
+        self._action(file_menu, tr("현재 탭 닫기"), "Ctrl+W",
+                     lambda: self.close_tab(self._active_tabs.currentIndex(), self._active_tabs))
+        edit_menu = self.menuBar().addMenu(tr("편집"))
+        self._action(edit_menu, tr("편집 시작"), "Ctrl+E", self.start_edit_current)
+        undo_action = self._action(edit_menu, tr("실행 취소"), "Ctrl+Z", lambda: self._edit_current("undo"))
+        redo_action = self._action(edit_menu, tr("다시 실행"), "Ctrl+Y", lambda: self._edit_current("redo"))
+        search_menu = self.menuBar().addMenu(tr("검색"))
+        self._action(search_menu, tr("찾기…"), "Ctrl+F", self.find_current)
+        self._action(search_menu, tr("다음 찾기"), "F3", self.find_next)
+        self._action(search_menu, tr("바꾸기…"), "Ctrl+H", self.replace_current_dialog)
+        move_menu = self.menuBar().addMenu(tr("이동"))
+        self._action(move_menu, tr("파일 처음"), "Ctrl+Home", lambda: self._seek_current(0))
+        self._action(move_menu, tr("파일 끝"), "Ctrl+End", lambda: self._seek_current(None))
+        self._action(move_menu, tr("바이트 오프셋…"), "Ctrl+G", lambda: self._call_current("goto_dialog"))
+        view_menu = self.menuBar().addMenu(tr("보기"))
+        text_action = self._action(view_menu, tr("텍스트 보기"), "", lambda: self._call_current("show_text"))
+        table_action = self._action(view_menu, tr("표 보기 (구분자 자동 감지)"), "", lambda: self._table_current(b"auto"))
+        self._action(view_menu, tr("CSV 표 보기"), "", lambda: self._table_current(b","))
+        self._action(view_menu, tr("TSV 표 보기"), "", lambda: self._table_current(b"\t"))
+        self._action(view_menu, tr("선택한 셀 전체 보기…"), "", lambda: self._call_current("show_csv_cell"))
+        self._action(view_menu, tr("다른 인코딩으로 다시 열기…"), "", self.reopen_encoding_current)
+        self._action(view_menu, tr("현재 인코딩으로 다시 열기"), "", self.reopen_same_encoding)
         view_menu.addSeparator()
-        self.line_numbers_action = QAction("줄 번호 표시", self)
+        self.line_numbers_action = QAction(tr("줄 번호 표시"), self)
         self.line_numbers_action.setCheckable(True)
         self.line_numbers_action.setChecked(font_settings().line_numbers())
         self.line_numbers_action.toggled.connect(font_settings().set_line_numbers)
         font_settings().line_numbers_changed.connect(self.line_numbers_action.setChecked)
         view_menu.addAction(self.line_numbers_action)
-        self._action(view_menu, "성능 표시", "F12", lambda: self._call_current("toggle_performance"))
-        format_menu = self.menuBar().addMenu("서식")
-        self._action(format_menu, "글꼴 설정…", "", self.show_font_dialog)
+        view_menu.addSeparator()
+        self.split_action = QAction(tr("좌우 분할 화면"), self)
+        self.split_action.setIconText(tr("분할"))
+        self.split_action.setCheckable(True)
+        self.split_action.setShortcut("Ctrl+\\")
+        self.split_action.toggled.connect(self.set_split)
+        view_menu.addAction(self.split_action)
+        self._action(view_menu, tr("현재 탭을 반대쪽 화면으로 이동"), "", self.move_current_to_other_side)
+        self._action(view_menu, tr("분할 비율 5:5로 맞추기"), "", self.equalize_split)
+        view_menu.addSeparator()
+        language_menu = view_menu.addMenu(tr("언어 (Language)"))
+        self.language_actions = {}
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        for code, name in LANGUAGES.items():
+            action = QAction(name, self)
+            action.setCheckable(True)
+            action.setChecked(code == font_settings().language())
+            action.triggered.connect(lambda _checked=False, code=code: self.choose_language(code))
+            group.addAction(action)
+            language_menu.addAction(action)
+            self.language_actions[code] = action
+        font_settings().language_changed.connect(self._sync_language_actions)
+        self._action(view_menu, tr("성능 표시"), "F12", lambda: self._call_current("toggle_performance"))
+        format_menu = self.menuBar().addMenu(tr("서식"))
+        self._action(format_menu, tr("글꼴 설정…"), "", self.show_font_dialog)
         format_menu.addSeparator()
-        zoom_in = self._action(format_menu, "글자 크게", "", lambda: font_settings().step_size(1))
+        zoom_in = self._action(format_menu, tr("글자 크게"), "", lambda: font_settings().step_size(1))
         # Ctrl+= is the unshifted '+' key; the keypad plus also matches Ctrl++.
         zoom_in.setShortcuts([*QKeySequence.keyBindings(QKeySequence.StandardKey.ZoomIn), QKeySequence("Ctrl+=")])
-        zoom_out = self._action(format_menu, "글자 작게", "", lambda: font_settings().step_size(-1))
+        zoom_out = self._action(format_menu, tr("글자 작게"), "", lambda: font_settings().step_size(-1))
         zoom_out.setShortcuts(QKeySequence.keyBindings(QKeySequence.StandardKey.ZoomOut))
-        self._action(format_menu, "기본 글자 크기", "Ctrl+0", font_settings().reset_size)
-        tools_menu = self.menuBar().addMenu("도구")
-        self._action(tools_menu, "인코딩·줄바꿈 변환 사본 저장…", "", self.export_current)
-        self._action(tools_menu, "현재 파일 인코딩·줄바꿈 변환…", "", lambda: self.export_current(True))
-        self._action(tools_menu, "편집 문서 줄바꿈 변환…", "", self.normalize_current_newlines)
-        self._action(tools_menu, "편집 문서 인코딩을 바꿔 저장…", "", self.save_current_with_encoding)
-        help_menu = self.menuBar().addMenu("도움말")
-        self._action(help_menu, "Gavi Editor 정보", "", self.show_about)
-        toolbar = self.addToolBar("주요 기능")
+        self._action(format_menu, tr("기본 글자 크기"), "Ctrl+0", font_settings().reset_size)
+        tools_menu = self.menuBar().addMenu(tr("도구"))
+        self._action(tools_menu, tr("인코딩·줄바꿈 변환 사본 저장…"), "", self.export_current)
+        self._action(tools_menu, tr("현재 파일 인코딩·줄바꿈 변환…"), "", lambda: self.export_current(True))
+        self._action(tools_menu, tr("편집 문서 줄바꿈 변환…"), "", self.normalize_current_newlines)
+        self._action(tools_menu, tr("편집 문서 인코딩을 바꿔 저장…"), "", self.save_current_with_encoding)
+        help_menu = self.menuBar().addMenu(tr("도움말"))
+        self._action(help_menu, tr("Gavi Editor 정보"), "", self.show_about)
+        toolbar = self.addToolBar(tr("주요 기능"))
         toolbar.setObjectName("mainToolbar")
         toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        for action in (new_action, open_action, save_action, undo_action, redo_action, text_action, table_action):
+        for action in (new_action, open_action, save_action, undo_action, redo_action, text_action, table_action,
+                       self.split_action):
             toolbar.addAction(action)
-        self._action(self, "다음 탭", "Ctrl+Tab", lambda: self._switch_tab(1))
-        self._action(self, "이전 탭", "Ctrl+Shift+Tab", lambda: self._switch_tab(-1))
+        self._action(self, tr("다음 탭"), "Ctrl+Tab", lambda: self._switch_tab(1))
+        self._action(self, tr("이전 탭"), "Ctrl+Shift+Tab", lambda: self._switch_tab(-1))
 
     def _action(self, parent, name, shortcut, callback):
         action = QAction(name, self)
@@ -1759,8 +2068,259 @@ class EditorWindow(QMainWindow):
         parent.addAction(action)
         return action
 
+    def _new_tabs(self):
+        tabs = QTabWidget()
+        tabs.setMovable(True)
+        tabs.setTabsClosable(True)
+        tabs.tabBar().installEventFilter(self)
+        tabs.tabCloseRequested.connect(lambda index, tabs=tabs: self.close_tab(index, tabs))
+        tabs.tabBarDoubleClicked.connect(lambda index, tabs=tabs: self.close_tab(index, tabs))
+        tabs.tabBarClicked.connect(lambda _index, tabs=tabs: self._set_active_tabs(tabs))
+        return tabs
+
+    def _pane_frame(self, tabs):
+        frame = QWidget()
+        layout = QVBoxLayout(frame)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        # The marker keeps a fixed height in split mode; only its color changes
+        # with the active pane so switching panes never resizes a viewer.
+        marker = QFrame(frame)
+        marker.setFixedHeight(2)
+        marker.setAutoFillBackground(True)
+        hint = QLabel(tr("파일을 열거나 이곳에 끌어 놓으세요."), frame)
+        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        hint.setEnabled(False)
+        hint.installEventFilter(self)
+        layout.addWidget(marker)
+        layout.addWidget(tabs)
+        layout.addWidget(hint)
+        self._pane_parts[tabs] = (frame, marker, hint)
+        return frame
+
+    def _update_panes(self):
+        for tabs, (_frame, marker, hint) in self._pane_parts.items():
+            empty = self._split and tabs.count() == 0
+            tabs.setVisible(not empty)
+            hint.setVisible(empty)
+            marker.setVisible(self._split)
+            marker.setBackgroundRole(QPalette.ColorRole.Highlight if tabs is self._active_tabs
+                                     else QPalette.ColorRole.Midlight)
+
+    def is_split(self):
+        return self._split
+
+    def active_tabs(self):
+        return self._active_tabs
+
+    def current_session(self):
+        return self._active_tabs.currentWidget()
+
+    def tabs_of(self, session):
+        """Return the pane that contains session, or None."""
+        for tabs in self._pane_parts:
+            if session is not None and tabs.indexOf(session) >= 0:
+                return tabs
+        return None
+
+    def _target_tabs(self, tabs):
+        if tabs is None:
+            tabs = self._active_tabs
+        return self.tabs if tabs is self.split_tabs and not self._split else tabs
+
+    def _set_active_tabs(self, tabs):
+        tabs = self._target_tabs(tabs)
+        if tabs is not self._active_tabs:
+            self._active_tabs = tabs
+            self._update_panes()
+
+    def _focus_changed(self, _old, new):
+        if new is None or self._closing:
+            return
+        for tabs, (frame, _marker, _hint) in self._pane_parts.items():
+            if frame.isAncestorOf(new):
+                self._set_active_tabs(tabs)
+                return
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.MouseButtonPress:
+            for tabs, (_frame, _marker, hint) in self._pane_parts.items():
+                if watched is hint:
+                    self._set_active_tabs(tabs)
+                elif watched is tabs.tabBar() and event.button() == Qt.MouseButton.LeftButton:
+                    index = watched.tabAt(event.position().toPoint())
+                    self._dragged_session = tabs.widget(index) if index >= 0 else None
+                    self._drag_start = event.position().toPoint() if self._dragged_session is not None else None
+        elif event.type() == QEvent.Type.MouseMove and self._dragged_session is not None:
+            for tabs in self._pane_parts:
+                if watched is tabs.tabBar():
+                    if not (event.buttons() & Qt.MouseButton.LeftButton):
+                        self._clear_tab_drag(watched)
+                    else:
+                        point = event.position().toPoint()
+                        if self._drag_badge.isVisible() or (
+                                self._drag_start is not None
+                                and (point - self._drag_start).manhattanLength() >= QApplication.startDragDistance()):
+                            self._update_tab_drag(watched, tabs, watched.mapTo(self, point))
+                    break
+        elif event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+            for tabs in self._pane_parts:
+                if watched is tabs.tabBar():
+                    session = self._dragged_session
+                    self._clear_tab_drag(watched)
+                    if session is not None and self._split:
+                        self._drop_tab_at(session, tabs, watched.mapTo(self, event.position().toPoint()))
+                    break
+        return super().eventFilter(watched, event)
+
+    def _update_tab_drag(self, bar, source, pos):
+        index = source.indexOf(self._dragged_session)
+        if index < 0:
+            self._clear_tab_drag(bar)
+            return
+        bar.setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._drag_badge.setText(source.tabText(index))
+        self._drag_badge.adjustSize()
+        x = min(max(0, pos.x() + 14), max(0, self.width() - self._drag_badge.width()))
+        y = min(max(0, pos.y() + 14), max(0, self.height() - self._drag_badge.height()))
+        self._drag_badge.move(x, y)
+        self._drag_badge.raise_()
+        self._drag_badge.show()
+        target = self._tabs_at(pos) if self._split else None
+        if target is not None and target is not source:
+            frame = self._pane_parts[target][0]
+            top_left = frame.mapTo(self, frame.rect().topLeft())
+            self._drop_indicator.setGeometry(top_left.x(), top_left.y(), frame.width(), frame.height())
+            self._drop_indicator.raise_()
+            self._drop_indicator.show()
+            self._drag_badge.raise_()
+        else:
+            self._drop_indicator.hide()
+
+    def _clear_tab_drag(self, bar=None):
+        self._dragged_session = None
+        self._drag_start = None
+        if bar is not None:
+            bar.unsetCursor()
+        self._drag_badge.hide()
+        self._drop_indicator.hide()
+
+    def _drop_tab_at(self, session, source, pos):
+        target = self._tabs_at(pos)
+        if target is None or target is source:
+            return False
+        bar = target.tabBar()
+        index = None
+        if target.isVisible() and bar.isVisible():
+            bar_pos = bar.mapFrom(self, pos)
+            if 0 <= bar_pos.y() <= bar.height():
+                for candidate in range(bar.count()):
+                    rect = bar.tabRect(candidate)
+                    if bar_pos.x() < rect.center().x():
+                        index = candidate
+                        break
+        return self._move_session(session, target, index=index)
+
+    def _tabs_at(self, pos):
+        widget = self.childAt(pos)
+        for tabs, (frame, _marker, _hint) in self._pane_parts.items():
+            if widget is not None and (widget is frame or frame.isAncestorOf(widget)):
+                return tabs
+        return None
+
+    def set_split(self, enabled):
+        """Show two panes side by side at 5:5, or merge them back into one."""
+        enabled = bool(enabled)
+        if enabled != self._split:
+            if enabled:
+                self._split = True
+                self._pane_parts[self.split_tabs][0].show()
+                self.equalize_split()
+                if self.tabs.count() > 1:
+                    self._move_session(self.tabs.currentWidget(), self.split_tabs)
+                else:
+                    self._set_active_tabs(self.split_tabs)
+            else:
+                current = self.current_session()
+                while self.split_tabs.count():
+                    if not self._move_session(self.split_tabs.widget(0), self.tabs, focus=False):
+                        # A table cell is still being edited; keep the split.
+                        enabled = True
+                        break
+                else:
+                    self._split = False
+                    self._active_tabs = self.tabs
+                    self._pane_parts[self.split_tabs][0].hide()
+                    if current is not None:
+                        self.tabs.setCurrentWidget(current)
+                        self._focus_session(current)
+            self._update_panes()
+        if self.split_action.isChecked() != enabled:
+            self.split_action.setChecked(enabled)
+
+    def equalize_split(self):
+        if self._split:
+            total = sum(self.splitter.sizes())
+            # Sizes are relative; equal values split the width 5:5.
+            self.splitter.setSizes([total // 2, total - total // 2] if total > 1 else [1, 1])
+
+    def move_current_to_other_side(self):
+        session = self.current_session()
+        if session is None:
+            return
+        if not self._split:
+            self.set_split(True)
+            if self.tabs_of(session) is self.split_tabs:
+                return
+        self._move_session(session, self.split_tabs if self.tabs_of(session) is self.tabs else self.tabs)
+
+    def _move_session(self, session, target, focus=True, index=None):
+        source = self.tabs_of(session)
+        if source is None or source is target:
+            return False
+        if session.csv_view is not None and not session.csv_view.commit_editor():
+            QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 다시 시도하세요."))
+            return False
+        source_index = source.indexOf(session)
+        label, tooltip = source.tabText(source_index), source.tabToolTip(source_index)
+        source.removeTab(source_index)
+        if index is None or index < 0 or index >= target.count():
+            index = target.addTab(session, label)
+        else:
+            index = target.insertTab(index, session, label)
+        target.setTabToolTip(index, tooltip)
+        if focus:
+            target.setCurrentIndex(index)
+            self._active_tabs = target
+            self._focus_session(session)
+        self._update_panes()
+        return True
+
+    @staticmethod
+    def _focus_session(session):
+        for widget in (session.csv_view, session.edit_canvas, session.viewer):
+            if widget is not None and not widget.isHidden():
+                widget.setFocus()
+                return
+
     def show_about(self):
-        QMessageBox.about(self, "Gavi Editor", "Gavi Editor\n대용량 텍스트 편집기 · Phase 2 개발 중")
+        QMessageBox.about(self, "Gavi Editor", tr("Gavi Editor\n대용량 텍스트 편집기 · Phase 2 개발 중"))
+
+    def choose_language(self, code):
+        """Save the UI language; the running windows keep theirs until restart."""
+        settings = font_settings()
+        if not settings.set_language(code):
+            return
+        if not settings.flush():
+            QMessageBox.warning(self, tr("언어 (Language)"), tr("설정 파일에 저장하지 못했습니다.\n{path}",
+                                                                path=settings.last_save_error))
+        elif code != ui_language():
+            QMessageBox.information(self, tr("언어 (Language)"), RESTART_NOTICE)
+
+    def _sync_language_actions(self, code):
+        action = self.language_actions.get(code)
+        if action is not None:
+            action.setChecked(True)
 
     def show_font_dialog(self):
         from .font_dialog import FontSettingsDialog
@@ -1769,20 +2329,107 @@ class EditorWindow(QMainWindow):
         dialog.exec()
 
     def _call_current(self, method):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is not None:
             getattr(session, method)()
 
+    def show_find_dialog(self, focus_replace=False):
+        session = self.current_session()
+        if session is None:
+            return None
+        from .search import FindReplaceDialog
+
+        if self._find_dialog is None:
+            self._find_dialog = FindReplaceDialog(self)
+        self._find_dialog.open_with_text(session._search_text, focus_replace=focus_replace)
+        return self._find_dialog
+
+    def replace_current_dialog(self):
+        return self.show_find_dialog(focus_replace=True)
+
+    def _update_find_dialog_status(self, message):
+        if self._find_dialog is not None:
+            self._find_dialog.set_status(message)
+
     def find_current(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is None:
             return
-        text, ok = QInputDialog.getText(self, "찾기", "찾을 텍스트 (UTF-8, 대소문자 구분)", text=session._search_text)
-        if ok and text:
+        if QInputDialog.getText is not _ORIGINAL_GET_TEXT:
+            text, ok = QInputDialog.getText(self, tr("찾기"), tr("찾을 텍스트 (UTF-8, 대소문자 구분)"),
+                                            text=session._search_text)
+            if ok and text:
+                session.search(text)
+            return
+        self.show_find_dialog(focus_replace=False)
+
+    def find_with_text(self, text):
+        session = self.current_session()
+        if session is not None and text:
             session.search(text)
 
+    def select_all_matches_current(self, text):
+        session = self.current_session()
+        if session is not None and text:
+            session.select_all_matches(text)
+
+    def replace_current(self, find_text, replace_text):
+        session = self.current_session()
+        if session is not None and find_text:
+            session.replace_one(find_text, replace_text)
+
+    def replace_all_current(self, find_text, replace_text):
+        session = self.current_session()
+        if session is None or not find_text or session.edit_saving:
+            return False
+        if session.edit_controller is None:
+            QMessageBox.warning(self, tr("바꾸기"), tr("편집 모드(Ctrl+E)에서 바꾸기를 사용할 수 있습니다."))
+            return False
+        try:
+            from gavi_core import SaveControl
+
+            from .encoding import ExportProgress
+
+            edit_control = SaveControl()
+        except (ImportError, AttributeError):
+            QMessageBox.warning(self, tr("바꾸기 오류"), tr("편집 엔진을 사용할 수 없습니다."))
+            return False
+        conversion_control = ExportProgress()
+        progress = QProgressDialog(tr("모두 바꾸는 중…"), tr("취소"), 0, 1000, self)
+        progress.setWindowModality(Qt.WindowModality.NonModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(250)
+        progress.canceled.connect(conversion_control.cancel)
+        progress.canceled.connect(edit_control.cancel)
+        timer = QTimer(progress)
+        timer.setInterval(100)
+
+        def update_progress():
+            if edit_control.total:
+                value = 500 + edit_control.done * 500 // edit_control.total
+            else:
+                value = conversion_control.done * 500 // max(1, conversion_control.total)
+            progress.setValue(min(1000, value))
+
+        timer.timeout.connect(update_progress)
+
+        def finished(_count, _next_found, _error):
+            timer.stop()
+            session.edit_replaced.disconnect(finished)
+            progress.close()
+            progress.deleteLater()
+
+        session.edit_replaced.connect(finished)
+        if session.replace_all(find_text, replace_text, conversion_control, edit_control):
+            timer.start()
+            return True
+        session.edit_replaced.disconnect(finished)
+        progress.deleteLater()
+        return False
+
     def find_next(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is None:
             return
         if session._search_text:
@@ -1791,12 +2438,12 @@ class EditorWindow(QMainWindow):
             self.find_current()
 
     def _edit_current(self, command):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is not None and session.edit_controller is not None and not session.edit_saving:
             session._edit_command(command, None)
 
     def _table_current(self, separator):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is not None and not session.edit_saving:
             session.start_csv(separator)
 
@@ -1804,30 +2451,30 @@ class EditorWindow(QMainWindow):
         if session is None or session.path is None or session.reader is None:
             return False
         if session.edit_saving:
-            QMessageBox.warning(self, "인코딩 다시 열기", "진행 중인 변환이 끝난 뒤 다시 시도하세요.")
+            QMessageBox.warning(self, tr("인코딩 다시 열기"), tr("진행 중인 변환이 끝난 뒤 다시 시도하세요."))
             return False
         if session.edit_controller is not None:
-            QMessageBox.warning(self, "인코딩 다시 열기", "편집 중인 문서는 닫은 뒤 다시 열어 주세요.")
+            QMessageBox.warning(self, tr("인코딩 다시 열기"), tr("편집 중인 문서는 닫은 뒤 다시 열어 주세요."))
             return False
         return True
 
     def reopen_encoding_current(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if not self._reopen_allowed(session):
             return
-        choices = {"자동 감지": None, "UTF-8": "utf-8", "UTF-16 LE": "utf-16-le",
+        choices = {tr("자동 감지"): None, "UTF-8": "utf-8", "UTF-16 LE": "utf-16-le",
                    "UTF-16 BE": "utf-16-be", "CP949": "cp949", "EUC-KR": "euc-kr", "ASCII": "ascii"}
-        choice, ok = QInputDialog.getItem(self, "인코딩 다시 열기", "인코딩", tuple(choices), 0, False)
+        choice, ok = QInputDialog.getItem(self, tr("인코딩 다시 열기"), tr("인코딩"), tuple(choices), 0, False)
         if ok:
             session.open_file(session.path, choices[choice])
 
     def reopen_same_encoding(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if self._reopen_allowed(session):
             session.open_file(session.path, session.reader.view_encoding)
 
     def _seek_current(self, offset):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is not None:
             if session.edit_controller is not None:
                 session._edit_command("document_end" if offset is None else "document_home", False)
@@ -1835,22 +2482,22 @@ class EditorWindow(QMainWindow):
                 session.seek(session.size if offset is None else offset)
 
     def start_edit_current(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is not None:
             with self._registry_lock:
                 documents = list(self.registry)
             document = next((doc for doc in documents if self._sessions.get(doc.id) is session), None)
             if document is not None and document.path is not None and session.reader is None:
-                QMessageBox.warning(self, "편집", "파일 열기가 끝난 뒤 편집을 시작하세요.")
+                QMessageBox.warning(self, tr("편집"), tr("파일 열기가 끝난 뒤 편집을 시작하세요."))
                 return
             session.begin_edit()
 
     def save_current(self, save_as=False, session=None, close_after=False):
-        session = session or self.tabs.currentWidget()
+        session = session or self.current_session()
         if session is None or session.edit_controller is None or session.edit_saving:
             return False
         if session.csv_view is not None and not session.csv_view.commit_editor():
-            QMessageBox.warning(self, "표 편집", "셀 편집을 완료한 뒤 저장하세요.")
+            QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 저장하세요."))
             return False
         with self._registry_lock:
             documents = list(self.registry)
@@ -1860,7 +2507,7 @@ class EditorWindow(QMainWindow):
         path = document.path
         overwrite = None
         if save_as or path is None:
-            selected, _ = QFileDialog.getSaveFileName(self, "다른 이름으로 저장", str(path or ""), "", "",
+            selected, _ = QFileDialog.getSaveFileName(self, tr("다른 이름으로 저장"), str(path or ""), "", "",
                                                        QFileDialog.Option.DontConfirmOverwrite)
             if not selected:
                 return False
@@ -1868,11 +2515,11 @@ class EditorWindow(QMainWindow):
         try:
             from gavi_core import OverwriteTarget, SaveControl
         except (ImportError, AttributeError):
-            QMessageBox.warning(self, "저장 오류", "저장 엔진을 사용할 수 없습니다.")
+            QMessageBox.warning(self, tr("저장 오류"), tr("저장 엔진을 사용할 수 없습니다."))
             return False
         if save_as or document.path is None:
             cancelled = threading.Event()
-            progress = QProgressDialog("저장 대상 확인 중…", "취소", 0, 0, self)
+            progress = QProgressDialog(tr("저장 대상 확인 중…"), tr("취소"), 0, 0, self)
             progress.setWindowModality(Qt.WindowModality.NonModal)
             progress.setMinimumDuration(250)
             progress.canceled.connect(cancelled.set)
@@ -1894,7 +2541,7 @@ class EditorWindow(QMainWindow):
                     if path.exists() and target_key != document._path_key:
                         overwrite = OverwriteTarget(path)
                 except Exception as exc:  # noqa: BLE001 - report worker failures in the UI
-                    error = str(exc)
+                    error = error_text(exc)
                 self.save_target_prepared.emit((session, document, path, close_after, progress,
                                                 cancelled, overwrite, error))
 
@@ -1926,10 +2573,10 @@ class EditorWindow(QMainWindow):
         if cancelled.is_set():
             return
         if error:
-            QMessageBox.warning(self, "저장 오류", error)
+            QMessageBox.warning(self, tr("저장 오류"), error)
             return
         if overwrite is not None and QMessageBox.question(
-                self, "덮어쓰기", f"이미 존재하는 파일을 덮어쓰시겠습니까?\n{path}",
+                self, tr("덮어쓰기"), tr("이미 존재하는 파일을 덮어쓰시겠습니까?\n{path}", path=path),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
@@ -1964,7 +2611,7 @@ class EditorWindow(QMainWindow):
             control = ExportProgress()
         else:
             control = SaveControl()
-        progress = QProgressDialog("저장 중…", "취소", 0, 1000, self)
+        progress = QProgressDialog(tr("저장 중…"), tr("취소"), 0, 1000, self)
         progress.setWindowModality(Qt.WindowModality.NonModal)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -1990,7 +2637,7 @@ class EditorWindow(QMainWindow):
         return False
 
     def export_current(self, replace_current=False):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is None or session.edit_saving:
             return False
         if replace_current and not self._reopen_allowed(session):
@@ -1998,26 +2645,26 @@ class EditorWindow(QMainWindow):
         if session.edit_controller is None:
             if session.reader is None:
                 return False
-            if "판별 불가" in session._encoding_label:
-                QMessageBox.warning(self, "인코딩 변환", "원본 인코딩을 수동으로 선택한 뒤 변환하세요.")
+            if tr("판별 불가") in session._encoding_label:
+                QMessageBox.warning(self, tr("인코딩 변환"), tr("원본 인코딩을 수동으로 선택한 뒤 변환하세요."))
                 return False
         if session.csv_view is not None and not session.csv_view.commit_editor():
-            QMessageBox.warning(self, "표 편집", "셀 편집을 완료한 뒤 저장하세요.")
+            QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 저장하세요."))
             return False
         options = ("UTF-8", "UTF-16 LE", "UTF-16 BE", "CP949", "EUC-KR", "ASCII")
         source_label = session._edit_encoding_label if session.edit_controller is not None else session._encoding_label
-        destination_label = "현재 파일" if replace_current else "사본"
-        chosen, ok = QInputDialog.getItem(self, "인코딩", f"원본: {source_label}\n{destination_label} 인코딩", options, 0, False)
+        destination_label = tr("현재 파일") if replace_current else tr("사본")
+        chosen, ok = QInputDialog.getItem(self, tr("인코딩"), tr("원본: {source}\n{destination} 인코딩", source=source_label, destination=destination_label), options, 0, False)
         if not ok:
             return False
         target = dict(zip(options, ("utf-8", "utf-16-le", "utf-16-be", "cp949", "euc-kr", "ascii")))[chosen]
-        endings = {"유지": None, "LF": "lf", "CRLF": "crlf", "CR": "cr"}
-        ending, ok = QInputDialog.getItem(self, "줄바꿈", f"{destination_label} 줄바꿈", tuple(endings), 0, False)
+        endings = {tr("유지"): None, "LF": "lf", "CRLF": "crlf", "CR": "cr"}
+        ending, ok = QInputDialog.getItem(self, tr("줄바꿈"), tr("{destination} 줄바꿈", destination=destination_label), tuple(endings), 0, False)
         if not ok:
             return False
         bom = False
         if target in ("utf-8", "utf-16-le", "utf-16-be"):
-            choice = QMessageBox.question(self, "BOM", f"{destination_label}에 BOM을 넣으시겠습니까?",
+            choice = QMessageBox.question(self, "BOM", tr("{destination}에 BOM을 넣으시겠습니까?", destination=destination_label),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No | QMessageBox.StandardButton.Cancel,
                 QMessageBox.StandardButton.No)
             if choice == QMessageBox.StandardButton.Cancel:
@@ -2026,7 +2673,7 @@ class EditorWindow(QMainWindow):
         if replace_current:
             path = session.path
             expected_source = getattr(session.reader, "source_fingerprint", None)
-            if QMessageBox.question(self, "현재 파일 변환", "현재 파일을 변환해 덮어쓰시겠습니까?",
+            if QMessageBox.question(self, tr("현재 파일 변환"), tr("현재 파일을 변환해 덮어쓰시겠습니까?"),
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return False
@@ -2035,13 +2682,13 @@ class EditorWindow(QMainWindow):
             if document is None:
                 return False
         else:
-            path, _ = QFileDialog.getSaveFileName(self, "인코딩 변환 사본 저장")
+            path, _ = QFileDialog.getSaveFileName(self, tr("인코딩 변환 사본 저장"))
             if not path:
                 return False
         from .encoding import ExportProgress
 
         control = ExportProgress()
-        progress = QProgressDialog(f"{destination_label} 변환 중…", "취소", 0, 1000, self)
+        progress = QProgressDialog(tr("{destination} 변환 중…", destination=destination_label), tr("취소"), 0, 1000, self)
         progress.setWindowModality(Qt.WindowModality.NonModal)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -2068,10 +2715,10 @@ class EditorWindow(QMainWindow):
             from .encoding import convert_replace
 
             if expected_source is None or _fingerprint(Path(destination).stat()) != expected_source:
-                raise OSError("열린 뒤 파일이 변경되었습니다. 다시 여세요.")
+                raise OSError(tr("열린 뒤 파일이 변경되었습니다. 다시 여세요."))
             overwrite = OverwriteTarget(Path(destination))
             if _fingerprint(Path(destination).stat()) != expected_source:
-                raise OSError("열린 뒤 파일이 변경되었습니다. 다시 여세요.")
+                raise OSError(tr("열린 뒤 파일이 변경되었습니다. 다시 여세요."))
             key = self.registry.prepare_save(destination)
             prepared = self.registry.prepare_open(destination)
             with self._registry_lock:
@@ -2111,14 +2758,14 @@ class EditorWindow(QMainWindow):
         return False
 
     def normalize_current_newlines(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is None or session.edit_controller is None or session.edit_saving:
             return False
         if session.csv_view is not None and not session.csv_view.commit_editor():
-            QMessageBox.warning(self, "표 편집", "셀 편집을 완료한 뒤 변환하세요.")
+            QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 변환하세요."))
             return False
         endings = {"LF": "lf", "CRLF": "crlf", "CR": "cr"}
-        chosen, ok = QInputDialog.getItem(self, "줄바꿈 변환", "편집 문서 줄바꿈", tuple(endings), 0, False)
+        chosen, ok = QInputDialog.getItem(self, tr("줄바꿈 변환"), tr("편집 문서 줄바꿈"), tuple(endings), 0, False)
         if not ok:
             return False
         try:
@@ -2128,10 +2775,10 @@ class EditorWindow(QMainWindow):
 
             edit_control = SaveControl()
         except (ImportError, AttributeError):
-            QMessageBox.warning(self, "변환 오류", "편집 엔진을 사용할 수 없습니다.")
+            QMessageBox.warning(self, tr("변환 오류"), tr("편집 엔진을 사용할 수 없습니다."))
             return False
         conversion_control = ExportProgress()
-        progress = QProgressDialog("줄바꿈 변환 중…", "취소", 0, 1000, self)
+        progress = QProgressDialog(tr("줄바꿈 변환 중…"), tr("취소"), 0, 1000, self)
         progress.setWindowModality(Qt.WindowModality.NonModal)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -2165,39 +2812,39 @@ class EditorWindow(QMainWindow):
         return False
 
     def save_current_with_encoding(self):
-        session = self.tabs.currentWidget()
+        session = self.current_session()
         if session is None or session.edit_controller is None or session.edit_saving:
             return False
         if session.csv_view is not None and not session.csv_view.commit_editor():
-            QMessageBox.warning(self, "표 편집", "셀 편집을 완료한 뒤 저장하세요.")
+            QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 저장하세요."))
             return False
         with self._registry_lock:
             document = next((doc for doc in self.registry if self._sessions.get(doc.id) is session), None)
         if document is None or document.path is None:
-            QMessageBox.warning(self, "인코딩 변환", "먼저 문서를 저장해 파일 경로를 지정하세요.")
+            QMessageBox.warning(self, tr("인코딩 변환"), tr("먼저 문서를 저장해 파일 경로를 지정하세요."))
             return False
         options = {"UTF-8": "utf-8", "UTF-16 LE": "utf-16-le", "UTF-16 BE": "utf-16-be",
                    "CP949": "cp949", "EUC-KR": "euc-kr", "ASCII": "ascii"}
-        chosen, ok = QInputDialog.getItem(self, "인코딩", "저장할 인코딩", tuple(options), 0, False)
+        chosen, ok = QInputDialog.getItem(self, tr("인코딩"), tr("저장할 인코딩"), tuple(options), 0, False)
         if not ok:
             return False
         encoding = options[chosen]
         bom = False
         if encoding in ("utf-8", "utf-16-le", "utf-16-be"):
-            answer = QMessageBox.question(self, "BOM", "BOM을 넣으시겠습니까?",
+            answer = QMessageBox.question(self, "BOM", tr("BOM을 넣으시겠습니까?"),
                                           QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No |
                                           QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.No)
             if answer == QMessageBox.StandardButton.Cancel:
                 return False
             bom = answer == QMessageBox.StandardButton.Yes
-        if QMessageBox.question(self, "인코딩 변경 저장", "현재 편집 내용을 선택한 인코딩으로 저장하시겠습니까?",
+        if QMessageBox.question(self, tr("인코딩 변경 저장"), tr("현재 편집 내용을 선택한 인코딩으로 저장하시겠습니까?"),
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return False
         from .encoding import ExportProgress
 
         control = ExportProgress()
-        progress = QProgressDialog("인코딩 변경 저장 중…", "취소", 0, 1000, self)
+        progress = QProgressDialog(tr("인코딩 변경 저장 중…"), tr("취소"), 0, 1000, self)
         progress.setWindowModality(Qt.WindowModality.NonModal)
         progress.setAutoClose(False)
         progress.setAutoReset(False)
@@ -2237,11 +2884,12 @@ class EditorWindow(QMainWindow):
         return False
 
     def _switch_tab(self, delta):
-        if self.tabs.count():
-            self.tabs.setCurrentIndex((self.tabs.currentIndex() + delta) % self.tabs.count())
+        tabs = self._active_tabs
+        if tabs.count():
+            tabs.setCurrentIndex((tabs.currentIndex() + delta) % tabs.count())
 
     def open_dialog(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "파일 열기")
+        paths, _ = QFileDialog.getOpenFileNames(self, tr("파일 열기"))
         for path in paths:
             self.open_file(path)
 
@@ -2253,15 +2901,17 @@ class EditorWindow(QMainWindow):
     def new_document(self):
         with self._registry_lock:
             document = self.registry.new()
-        session = self._create_session(document, "새 문서")
+        session = self._create_session(document, tr("새 문서"), self._active_tabs)
         session.first_page = True
         session.viewer.show_page(Page(0, ("",), 0, False, True))
-        session.statusBar().showMessage("새 문서 | 읽기 전용: 편집 준비 중")
+        session.statusBar().showMessage(tr("새 문서 | 읽기 전용: 편집 준비 중"))
         session.begin_edit()
 
-    def open_file(self, path):
+    def open_file(self, path, tabs=None):
         if self._closing:
             return
+        # Keep the pane chosen when opening started; registration is async.
+        tabs = self._target_tabs(tabs)
 
         def register():
             try:
@@ -2281,37 +2931,41 @@ class EditorWindow(QMainWindow):
                             return
                         break
             except (OSError, ValueError, RuntimeError) as exc:
-                self.registered.emit(None, False, str(exc))
+                self.registered.emit(None, False, error_text(exc), tabs)
             else:
-                self.registered.emit(document, created, None)
+                self.registered.emit(document, created, None, tabs)
         self._registration_pool.submit(register)
 
-    def _registered(self, document, created, error):
+    def _registered(self, document, created, error, tabs=None):
         if self._closing:
             if created:
                 with self._registry_lock:
                     self.registry.remove(document)
             return
         if error:
-            QMessageBox.warning(self, "파일 오류", error)
+            QMessageBox.warning(self, tr("파일 오류"), error)
             return
         if not created:
             session = self._sessions.get(document.id)
             if session is not None:
                 owner = session.window()
-                owner.tabs.setCurrentWidget(session)
+                owner_tabs = owner.tabs_of(session)
+                if owner_tabs is not None:
+                    owner_tabs.setCurrentWidget(session)
+                    owner._set_active_tabs(owner_tabs)
                 owner.showNormal()
                 owner.raise_()
                 owner.activateWindow()
             else:
                 # A previous registration may have been closed after this
                 # lookup but before its queued result reached the UI thread.
-                self.open_file(document.path)
+                self.open_file(document.path, tabs)
             return
-        session = self._create_session(document, document.path.name)
+        session = self._create_session(document, document.path.name, tabs)
         session.open_file(document.path)
 
-    def _create_session(self, document, label):
+    def _create_session(self, document, label, tabs=None):
+        tabs = self._target_tabs(tabs)
         session = Window()
         session.menuBar().hide()
         for action in session.findChildren(QAction):
@@ -2320,58 +2974,69 @@ class EditorWindow(QMainWindow):
         session.open_failed.connect(lambda: self._close_document(document))
         session.modified_changed.connect(lambda modified: self._set_modified(document, modified))
         session.edit_saved.connect(lambda path, error: self._saved(document, path, error))
-        session.edit_close_ready.connect(lambda: self.close_tab(self.tabs.indexOf(session)))
-        index = self.tabs.addTab(session, label)
+        session.edit_close_ready.connect(lambda: self._close_session(session))
+        session.search_status_changed.connect(self._update_find_dialog_status)
+        index = tabs.addTab(session, label)
         if document.path is not None:
-            self.tabs.setTabToolTip(index, str(document.path))
-        self.tabs.setCurrentIndex(index)
+            tabs.setTabToolTip(index, str(document.path))
+        tabs.setCurrentIndex(index)
+        self._set_active_tabs(tabs)
+        self._update_panes()
         return session
 
     def _set_modified(self, document, modified):
         document.modified = modified
         session = self._sessions.get(document.id)
-        index = self.tabs.indexOf(session) if session is not None else -1
-        if index >= 0:
-            self.tabs.setTabText(index, (document.path.name if document.path else "새 문서") + (" *" if modified else ""))
+        tabs = self.tabs_of(session)
+        if tabs is not None:
+            tabs.setTabText(tabs.indexOf(session),
+                            (document.path.name if document.path else tr("새 문서")) + (" *" if modified else ""))
 
     def _saved(self, document, path, error):
         if error is None:
             session = self._sessions.get(document.id)
             if session is not None:
                 session.path = str(document.path)
-                index = self.tabs.indexOf(session)
-                if index >= 0:
-                    self.tabs.setTabToolTip(index, str(document.path))
+                tabs = self.tabs_of(session)
+                if tabs is not None:
+                    tabs.setTabToolTip(tabs.indexOf(session), str(document.path))
                     self._set_modified(document, False)
 
     def _close_document(self, document):
         session = self._sessions.pop(document.id, None)
         if session is None:
             return
-        index = self.tabs.indexOf(session)
-        if index >= 0:
-            self.tabs.removeTab(index)
+        tabs = self.tabs_of(session)
+        if tabs is not None:
+            tabs.removeTab(tabs.indexOf(session))
+            self._update_panes()
         with self._registry_lock:
             self.registry.remove(document)
         session.close()
         self._retired.append(session)
         self._cleanup_timer.start()
 
-    def close_tab(self, index):
-        session = self.tabs.widget(index) if index >= 0 else None
+    def _close_session(self, session):
+        tabs = self.tabs_of(session)
+        return tabs is not None and self.close_tab(tabs.indexOf(session), tabs)
+
+    def close_tab(self, index, tabs=None):
+        """Close a tab by index in tabs (the primary pane by default)."""
+        tabs = self.tabs if tabs is None else tabs
+        session = tabs.widget(index) if index >= 0 else None
         if session is not None:
             with self._registry_lock:
                 documents = list(self.registry)
             for document in documents:
                 if self._sessions.get(document.id) is session:
                     if session.csv_view is not None and not session.csv_view.commit_editor():
-                        QMessageBox.warning(self, "표 편집", "셀 편집을 완료한 뒤 닫으세요.")
+                        QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 닫으세요."))
                         return False
                     if session.edit_pending:
-                        QMessageBox.warning(self, "문서 닫기", "진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요.")
+                        QMessageBox.warning(self, tr("문서 닫기"), tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
                         return False
                     if session.edit_dirty:
-                        choice = QMessageBox.question(self, "문서 닫기", "변경 내용을 저장하시겠습니까?",
+                        choice = QMessageBox.question(self, tr("문서 닫기"), tr("변경 내용을 저장하시겠습니까?"),
                             QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                             QMessageBox.StandardButton.Cancel)
                         if choice == QMessageBox.StandardButton.Save:
@@ -2414,19 +3079,24 @@ class EditorWindow(QMainWindow):
         paths = self._dropped_paths(event.mimeData())
         if paths:
             event.acceptProposedAction()
+            tabs = self._tabs_at(event.position().toPoint())
             for path in paths:
-                self.open_file(path)
+                self.open_file(path, tabs)
         else:
             event.ignore()
 
     def closeEvent(self, event):
-        for index in range(self.tabs.count() - 1, -1, -1):
-            if not self.close_tab(index):
-                event.ignore()
-                return
+        for tabs in (self.split_tabs, self.tabs):
+            for index in range(tabs.count() - 1, -1, -1):
+                if not self.close_tab(index, tabs):
+                    event.ignore()
+                    return
         with self.workspace.condition:
             self._closing = True
             self.workspace.condition.notify_all()
+        if self._focus_connected:
+            self._focus_connected = False
+            QApplication.instance().focusChanged.disconnect(self._focus_changed)
         self._registration_pool.shutdown(wait=False, cancel_futures=True)
         self._cleanup_timer.start()
         super().closeEvent(event)
@@ -2434,6 +3104,11 @@ class EditorWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    from .i18n import install_qt_translations, set_language
+
+    # The language is fixed for the process: every widget is built with it.
+    set_language(font_settings().language())
+    install_qt_translations(app)
     window = EditorWindow()
     window.show()
     for path in sys.argv[1:]:

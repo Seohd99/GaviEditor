@@ -4,6 +4,7 @@ import codecs
 import re
 from bisect import bisect_left, bisect_right
 
+from .i18n import tr
 from .model import CHUNK, MAX_READ, Page, ScrollCancelled, checked_read
 
 _UTF16 = {"utf-16-le", "utf-16-be"}
@@ -43,7 +44,7 @@ def _window(reader, offset, encoding, limit):
     begin -= begin % unit
     raw = checked_read(reader, begin, min(limit, reader.size - begin))
     if len(raw) != min(limit, reader.size - begin):
-        raise OSError("파일을 끝까지 읽지 못했습니다.")
+        raise OSError(tr("파일을 끝까지 읽지 못했습니다."))
     if unit == 2 and begin + len(raw) < reader.size and len(raw) % 2:
         raw = raw[:-1]
     breaks = _breaks(raw, encoding)
@@ -168,7 +169,7 @@ def move_lines(reader, offset, lines, encoding, cancelled=None):
             begin = end
             raw = checked_read(reader, begin, min(MAX_READ, reader.size - begin))
             if not raw:
-                raise OSError("파일을 끝까지 읽지 못했습니다.")
+                raise OSError(tr("파일을 끝까지 읽지 못했습니다."))
             if unit == 2 and begin + len(raw) < reader.size and len(raw) % 2:
                 raw = raw[:-1]
             breaks = _breaks(raw, encoding)
@@ -204,7 +205,7 @@ def build_index(reader, encoding, cancelled, progress, stride=1024):
         length = min(CHUNK, reader.size - offset)
         block = checked_read(reader, offset, length)
         if len(block) != length:
-            raise OSError("파일을 끝까지 읽지 못했습니다.")
+            raise OSError(tr("파일을 끝까지 읽지 못했습니다."))
         base = offset - len(pending)
         raw = pending + block
         pending = b""

@@ -4,7 +4,14 @@ import time
 from unittest.mock import patch
 
 import pytest
-from PySide6.QtCore import QItemSelectionModel, QPoint, QPointF, Qt
+from PySide6.QtCore import (
+    QCoreApplication,
+    QEvent,
+    QItemSelectionModel,
+    QPoint,
+    QPointF,
+    Qt,
+)
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
@@ -54,6 +61,7 @@ def test_csv_table_edits_shared_document_and_undo(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -89,6 +97,7 @@ def test_cp949_csv_cell_edit_saves_in_original_encoding(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -116,6 +125,7 @@ def test_large_quoted_record_is_previewed_without_blocking_later_rows(tmp_path, 
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -154,6 +164,7 @@ def test_cell_detail_pages_unescape_and_preserve_multibyte_boundaries(tmp_path, 
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -188,6 +199,7 @@ def test_tsv_virtual_fetches_incrementally(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -212,6 +224,7 @@ def test_auto_detect_table_mode(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -232,6 +245,7 @@ def test_active_cell_editor_commits_before_switching_to_text(tmp_path, monkeypat
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -260,6 +274,7 @@ def test_table_copy_and_rapid_scroll_load_more_rows(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -294,6 +309,7 @@ def test_malformed_csv_reports_error_without_modifying_document(tmp_path, monkey
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -315,6 +331,7 @@ def test_invalid_utf8_cell_cannot_be_edited(tmp_path, monkeypatch):
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -340,6 +357,7 @@ def test_ctrl_z_in_cell_editor_does_not_undo_prior_document_edit(tmp_path, monke
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
     window.show()
+    window.activateWindow()
     try:
         window.open_file(path)
         wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
@@ -363,5 +381,73 @@ def test_ctrl_z_in_cell_editor_does_not_undo_prior_document_edit(tmp_path, monke
         assert pane.edit_dirty
         QTest.keyClick(editor, Qt.Key.Key_Escape)
         app.processEvents()
+    finally:
+        close(window)
+
+
+def test_cell_focus_exit_and_edit_preserve_column_widths_without_blank_reset(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    path = tmp_path / "widths.csv"
+    path.write_bytes(b"h1,h2\nfirst,second\nthird,fourth\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    window.activateWindow()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        pane.start_csv(b",")
+        wait_for(app, lambda: pane.csv_model is not None and pane.csv_model.rowCount() == 2)
+        model, view = pane.csv_model, pane.csv_view
+        view.setColumnWidth(0, 260)
+        view.setColumnWidth(1, 320)
+        assert (view.columnWidth(0), view.columnWidth(1)) == (260, 320)
+
+        resets = []
+        observed_counts = []
+        observed_values = []
+        model.modelReset.connect(lambda: resets.append(True))
+        view.painted.connect(lambda: (
+            observed_counts.append((model.rowCount(), model.columnCount())),
+            observed_values.append(model.data(model.index(0, 0))),
+        ))
+
+        first = model.index(0, 0)
+        second = model.index(0, 1)
+        view.setCurrentIndex(first)
+        view.edit(first)
+        wait_for(app, lambda: isinstance(app.focusWidget(), QLineEdit))
+        QTest.mouseClick(view.viewport(), Qt.MouseButton.LeftButton, pos=view.visualRect(second).center())
+        app.processEvents()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert not pane.edit_dirty
+        assert pane.edit_pending == 0
+        assert (view.columnWidth(0), view.columnWidth(1)) == (260, 320)
+
+        view.setCurrentIndex(first)
+        view.edit(first)
+        wait_for(app, lambda: isinstance(app.focusWidget(), QLineEdit))
+        editor = app.focusWidget()
+        editor.selectAll()
+        QTest.keyClicks(editor, "updated")
+        app.processEvents()
+        observed_counts.clear()
+        observed_values.clear()
+        QTest.keyClick(editor, Qt.Key.Key_Return)
+        app.processEvents()
+        assert model.data(first) == "updated"
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty and first.row() not in model.stale)
+        assert model.data(first) == "updated"
+        assert (view.columnWidth(0), view.columnWidth(1)) == (260, 320)
+        assert not resets
+        assert all(counts == (2, 2) for counts in observed_counts)
+        assert all(value == "updated" for value in observed_values)
+
+        window._edit_current("undo")
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_dirty and model.data(first) == "first")
+        assert (view.columnWidth(0), view.columnWidth(1)) == (260, 320)
+        assert not resets
     finally:
         close(window)

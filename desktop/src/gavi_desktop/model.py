@@ -6,6 +6,8 @@ from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from dataclasses import dataclass
 
+from .i18n import tr
+
 CHUNK = 256 * 1024
 MAX_READ = 1024 * 1024
 _NEWLINE = re.compile(rb'\r\n|\r|\n')
@@ -53,10 +55,10 @@ class CachedReader:
 
 def checked_read(reader, offset, length):
     if not reader.check_unchanged():
-        raise OSError("파일이 외부에서 변경되었습니다. 다시 여세요.")
+        raise OSError(tr("파일이 외부에서 변경되었습니다. 다시 여세요."))
     data = reader.read(offset, min(length, MAX_READ))
     if not reader.check_unchanged():
-        raise OSError("파일이 외부에서 변경되었습니다. 다시 여세요.")
+        raise OSError(tr("파일이 외부에서 변경되었습니다. 다시 여세요."))
     return data
 
 
@@ -67,14 +69,14 @@ def starts(data):
 
 def checked_window(reader, offset, length):
     if not reader.check_unchanged():
-        raise OSError("파일이 외부에서 변경되었습니다. 다시 여세요.")
+        raise OSError(tr("파일이 외부에서 변경되었습니다. 다시 여세요."))
     if hasattr(reader, 'read_window'):
         result = reader.read_window(offset, min(length, MAX_READ))
     else:
         data = reader.read(offset, min(length, MAX_READ))
         result = (data, list(starts(data)))
     if not reader.check_unchanged():
-        raise OSError("파일이 외부에서 변경되었습니다. 다시 여세요.")
+        raise OSError(tr("파일이 외부에서 변경되었습니다. 다시 여세요."))
     return result
 
 
@@ -180,7 +182,7 @@ def move_lines(reader, offset, lines, cancelled=None):
             begin = end
             raw, breaks = checked_window(reader, begin, min(MAX_READ, reader.size - begin))
             if not raw:
-                raise OSError("파일을 끝까지 읽지 못했습니다.")
+                raise OSError(tr("파일을 끝까지 읽지 못했습니다."))
             first = 0
     if lines < 0 and offset:
         check_cancelled()
@@ -215,7 +217,7 @@ def build_index(reader, cancelled, progress, stride=1024):
     while offset < reader.size and not cancelled():
         data = checked_read(reader, offset, min(CHUNK, reader.size - offset))
         if not data:
-            raise OSError("파일을 끝까지 읽지 못했습니다.")
+            raise OSError(tr("파일을 끝까지 읽지 못했습니다."))
         for i, b in enumerate(data):
             absolute = offset + i
             if pending_cr:

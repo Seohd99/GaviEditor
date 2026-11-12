@@ -9,6 +9,8 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 
+from .i18n import tr
+
 CHUNK = 64 * 1024
 MAX_RECORD = 1024 * 1024
 MAX_FIELDS = 4096
@@ -182,18 +184,18 @@ def read_cell_page(reader, start, end, cursor, revision, page_size=CHUNK):
 
     def check():
         if not reader.check_unchanged() or reader.revision != revision:
-            raise OSError("문서가 변경되어 셀을 다시 열어야 합니다.")
+            raise OSError(tr("문서가 변경되어 셀을 다시 열어야 합니다."))
 
     def read(offset, length):
         data = reader.read(offset, length)
         if len(data) != length:
-            raise OSError("셀 읽기가 중단되었습니다.")
+            raise OSError(tr("셀 읽기가 중단되었습니다."))
         return data
 
     check()
     quoted = start < end and read(start, 1) == b'"'
     if quoted and (end - start < 2 or read(end - 1, 1) != b'"'):
-        raise CsvFormatError("셀의 따옴표가 올바르지 않습니다.")
+        raise CsvFormatError(tr("셀의 따옴표가 올바르지 않습니다."))
     first, last = (start + 1, end - 1) if quoted else (start, end)
     offset = first if cursor is None else cursor
     if not first <= offset <= last:
@@ -211,7 +213,7 @@ def read_cell_page(reader, start, end, cursor, revision, page_size=CHUNK):
     consumed -= len(decoder.getstate()[0])
     next_cursor = offset + consumed
     if next_cursor == offset and offset < last:
-        raise OSError("셀 페이지가 진행되지 않았습니다.")
+        raise OSError(tr("셀 페이지가 진행되지 않았습니다."))
     check()
     return text, next_cursor, next_cursor == last
 
@@ -269,7 +271,7 @@ def detect_separator(reader, limit=64 * 1024):
                 scores.append(((count / len(widths), width), separator))
     scores.sort(reverse=True)
     if not scores or (len(scores) > 1 and scores[0][0] == scores[1][0]):
-        raise CsvFormatError("구분자를 결정할 수 없습니다. CSV 또는 TSV를 선택하세요.")
+        raise CsvFormatError(tr("구분자를 결정할 수 없습니다. CSV 또는 TSV를 선택하세요."))
     return scores[0][1]
 
 
@@ -301,6 +303,14 @@ class SparseRecordIndex:
         if not 0 <= number <= self.records:
             raise ValueError("record has not been indexed")
         return self.points[bisect_right(self.points, (number, 2**64)) - 1]
+
+    def truncate(self, number):
+        if number < 0:
+            raise ValueError("invalid record number")
+        keep = bisect_right(self.points, (number, 2**64))
+        self.points = self.points[:max(1, keep)]
+        self.records, self.scanned_bytes = self.points[-1]
+        self.complete = False
 
 
 @dataclass(frozen=True)
@@ -343,7 +353,7 @@ class CsvPageStore:
                                 number=checkpoint[0], offset=checkpoint[1], cancelled=cancelled)
         for record in iterator:
             if record.number == 0:
-                self.header = tuple(field.value + ("… [앞부분만 표시]" if field.truncated else "")
+                self.header = tuple(field.value + (tr("… [앞부분만 표시]") if field.truncated else "")
                                     for field in record.fields)
             weight = record.next_offset - record.start
             if record.number >= record_number and rows and used + weight > MAX_PAGE_BYTES:
@@ -377,4 +387,5 @@ class CsvPageStore:
             raise CsvCancelled()
         self.session.select(field.start, field.end)
         self.session.replace(serialized.decode("utf-8"))
-        self._refresh()
+        self.index.truncate(record.number)
+        self._revision = self.session.document.revision

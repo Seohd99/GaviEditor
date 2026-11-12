@@ -1,0 +1,91 @@
+"""Korean text for English error messages that can reach the user.
+
+The native engine and internal checks raise English messages. Korean mode
+shows the known ones below; anything else (operating system errors, bugs)
+is shown unchanged.
+"""
+
+ERRORS_KO = {
+    # Native engine (core/src)
+    "cannot allocate scratch file": "임시 파일을 만들 수 없습니다.",
+    "destination exists": "대상 파일이 이미 있습니다.",
+    "destination is read only": "대상 파일이 읽기 전용입니다.",
+    "document contains invalid UTF-8": "문서에 잘못된 UTF-8이 있습니다.",
+    "document ends in incomplete UTF-8": "문서가 불완전한 UTF-8로 끝납니다.",
+    "document file changed": "문서 파일이 외부에서 변경되었습니다.",
+    "document path or revision changed": "문서 경로 또는 내용이 변경되었습니다.",
+    "document read truncated": "문서를 끝까지 읽지 못했습니다.",
+    "document revision changed": "문서 내용이 변경되었습니다.",
+    "file changed during indexing": "인덱싱 중 파일이 외부에서 변경되었습니다.",
+    "file changed during lookup": "조회 중 파일이 외부에서 변경되었습니다.",
+    "missing file name": "파일 이름이 없습니다.",
+    "offset exceeds file size": "위치가 파일 크기를 넘습니다.",
+    "original read truncated": "원본을 끝까지 읽지 못했습니다.",
+    "overwrite target changed": "덮어쓸 대상 파일이 변경되었습니다.",
+    "overwrite target path changed": "덮어쓸 대상 경로가 변경되었습니다.",
+    "save cancelled": "저장이 취소되었습니다.",
+    "conversion cancelled": "변환이 취소되었습니다.",
+    "scratch file too large": "임시 파일이 너무 큽니다.",
+    "staging file changed": "저장용 임시 파일이 변경되었습니다.",
+    "staging is not a regular file": "저장용 임시 파일이 일반 파일이 아닙니다.",
+    "target is not a regular file": "대상이 일반 파일이 아닙니다.",
+    # Saving and documents
+    "destination already exists": "대상 파일이 이미 있습니다.",
+    "missing destination name": "저장할 파일 이름이 없습니다.",
+    "source is not a regular file": "원본이 일반 파일이 아닙니다.",
+    "source changed while opening": "여는 중 원본이 변경되었습니다.",
+    "source changed before saving": "저장 전에 원본이 변경되었습니다.",
+    "source or document changed during saving": "저장 중 원본 또는 문서가 변경되었습니다.",
+    "saved destination changed after commit": "저장 후 대상 파일이 변경되었습니다.",
+    "path is not a regular file": "일반 파일이 아닙니다.",
+    "target is being saved": "대상 파일을 저장하는 중입니다.",
+    "target is open in another document": "대상 파일이 다른 문서에서 열려 있습니다.",
+    "saved path changed during save": "저장 중 저장 경로가 변경되었습니다.",
+    "saved target is open in another document": "저장한 파일이 다른 문서에서 열려 있습니다.",
+    "document has an active save": "문서를 저장하는 중입니다.",
+    "document undo history changed": "실행 취소 기록이 변경되었습니다.",
+    "document redo history changed": "다시 실행 기록이 변경되었습니다.",
+    # Encoding conversion
+    "unsupported encoding": "지원하지 않는 인코딩입니다.",
+    "encoding does not support a BOM": "이 인코딩은 BOM을 지원하지 않습니다.",
+    "source encoding does not support a BOM": "원본 인코딩은 BOM을 지원하지 않습니다.",
+    "source BOM does not match encoding": "원본 BOM이 인코딩과 맞지 않습니다.",
+    "source BOM does not match encoding or BOM setting": "원본 BOM이 인코딩 또는 BOM 설정과 맞지 않습니다.",
+    "source changed during conversion": "변환 중 원본이 변경되었습니다.",
+    "source revision changed during conversion": "변환 중 원본이 변경되었습니다.",
+    "source changed while preparing conversion": "변환 준비 중 원본이 변경되었습니다.",
+    "source read truncated": "원본을 끝까지 읽지 못했습니다.",
+    "source encoding does not round-trip exactly": "원본 인코딩으로 정확히 되돌릴 수 없습니다.",
+    "source codec retained too much pending input": "원본 인코딩을 해석하는 중 처리하지 못한 입력이 너무 많습니다.",
+    "document changed": "문서가 변경되었습니다.",
+    "document changed or sample truncated": "문서가 변경되었거나 표본을 끝까지 읽지 못했습니다.",
+    "document changed during conversion": "변환 중 문서가 변경되었습니다.",
+    "document revision changed during conversion": "변환 중 문서가 변경되었습니다.",
+    "staging write did not complete": "임시 파일 쓰기를 완료하지 못했습니다.",
+    # CSV
+    "document changed during CSV read": "CSV를 읽는 중 문서가 변경되었습니다.",
+    "document revision changed during CSV read": "CSV를 읽는 중 문서가 변경되었습니다.",
+    "record has too many fields": "레코드의 필드가 너무 많습니다.",
+    "unexpected byte after closing quote": "닫는 따옴표 뒤에 예상하지 못한 문자가 있습니다.",
+    "quote in an unquoted field": "따옴표로 묶지 않은 필드에 따옴표가 있습니다.",
+    "unterminated quoted field": "따옴표로 묶은 필드가 닫히지 않았습니다.",
+    "field exceeds size limit": "필드가 크기 제한을 넘습니다.",
+    "serialized field exceeds size limit": "저장할 필드가 크기 제한을 넘습니다.",
+    "edited record exceeds size limit": "수정한 레코드가 크기 제한을 넘습니다.",
+    "cell does not exist": "셀이 없습니다.",
+    "cell contains invalid UTF-8": "셀에 잘못된 UTF-8이 있습니다.",
+    # Reading, lines and positions
+    "file changed during line lookup": "줄 번호 확인 중 파일이 변경되었습니다.",
+    "line lookup read truncated": "줄 번호 확인 중 파일을 끝까지 읽지 못했습니다.",
+    "document changed during newline sample": "줄바꿈 확인 중 문서가 변경되었습니다.",
+    "document changed during newline scan": "줄바꿈 확인 중 문서가 변경되었습니다.",
+    "newline scan read truncated": "줄바꿈 확인 중 파일을 끝까지 읽지 못했습니다.",
+    "document changed during position calculation": "위치 계산 중 문서가 변경되었습니다.",
+    "boundary index read truncated": "문자 경계 확인 중 파일을 끝까지 읽지 못했습니다.",
+    "display row ended inside a character": "표시 줄이 문자 중간에서 끝났습니다.",
+    "caret is outside the bounded edit page": "커서가 표시 범위 밖에 있습니다.",
+    "not a character boundary": "문자 경계가 아닙니다.",
+}
+
+# English prefixes of composite messages; the rest of the text is kept.
+ERROR_PREFIXES_KO = ()

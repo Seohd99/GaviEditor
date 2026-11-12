@@ -11,8 +11,9 @@ from PySide6.QtWidgets import (
     QTableView,
 )
 
-from .csv_records import MAX_PAGE_ROWS, MAX_RECORD
+from .csv_records import MAX_PAGE_ROWS, MAX_RECORD, Field, Record
 from .font_settings import current_font, font_settings
+from .i18n import error_text, tr
 
 MAX_CACHE_ROWS = 128
 MAX_CACHE_BYTES = 2 * 1024 * 1024
@@ -44,6 +45,8 @@ class CsvTableModel(QAbstractTableModel):
         self.cache = OrderedDict()
         self.cache_bytes = 0
         self.pending = set()
+        self.stale = set()
+        self._edit_backup = None
 
     def rowCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else self.known
@@ -79,19 +82,23 @@ class CsvTableModel(QAbstractTableModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             return None
-        record = self.cache.get(index.row())
+        row = index.row()
+        record = self.cache.get(row)
         if record is None:
-            self._request(index.row())
+            self._request(row)
             return None
-        self.cache.move_to_end(index.row())
+        if row in self.stale:
+            self._request(row)
+        self.cache.move_to_end(row)
         if index.column() >= len(record.fields):
             return ""
         field = record.fields[index.column()]
-        return field.value + ("… [앞부분만 표시]" if field.truncated else "")
+        return field.value + (tr("… [앞부분만 표시]") if field.truncated else "")
 
     def flags(self, index):
         flags = super().flags(index)
-        record = self.cache.get(index.row()) if index.isValid() else None
+        row = index.row() if index.isValid() else -1
+        record = self.cache.get(row) if row >= 0 and row not in self.stale else None
         if (not self.editing and record is not None and index.column() < len(record.fields) and
                 record.fields[index.column()].valid_utf8 and record.next_offset - record.start <= MAX_RECORD):
             flags |= Qt.ItemFlag.ItemIsEditable
@@ -99,26 +106,42 @@ class CsvTableModel(QAbstractTableModel):
 
     def copy_value(self, index):
         """Return complete cell text, or reject lossy display previews."""
-        record = self.cache.get(index.row())
+        row = index.row()
+        record = self.cache.get(row)
         if record is None:
-            self._request(index.row())
+            self._request(row)
             return None
-        self.cache.move_to_end(index.row())
+        if row in self.stale:
+            self._request(row)
+        self.cache.move_to_end(row)
         if index.column() >= len(record.fields):
             return ""
         field = record.fields[index.column()]
         if field.truncated:
-            raise ValueError("셀의 앞부분만 표시되어 복사할 수 없습니다. 셀 상세 보기에서 내용을 확인하세요.")
+            raise ValueError(tr("셀의 앞부분만 표시되어 복사할 수 없습니다. 셀 상세 보기에서 내용을 확인하세요."))
         if not field.valid_utf8:
-            raise ValueError("셀에 잘못된 UTF-8이 있어 내용을 정확하게 복사할 수 없습니다.")
+            raise ValueError(tr("셀에 잘못된 UTF-8이 있어 내용을 정확하게 복사할 수 없습니다."))
         return field.value
 
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
         if (role != Qt.ItemDataRole.EditRole or not index.isValid() or self.editing or
                 self.revision is None or not (self.flags(index) & Qt.ItemFlag.ItemIsEditable)):
             return False
+        row, column = index.row(), index.column()
+        record = self.cache.get(row)
+        text = str(value)
+        if record is None or column >= len(record.fields) or record.fields[column].value == text:
+            return False
+        field = record.fields[column]
+        fields = list(record.fields)
+        fields[column] = Field(text, field.start, field.end, True, False)
+        updated = Record(record.number, record.start, record.next_offset, tuple(fields))
+        self._edit_backup = (row, record)
+        self.cache_bytes += _record_weight(updated) - _record_weight(record)
+        self.cache[row] = updated
         self.editing = True
-        self.request_edit.emit(index.row(), index.column(), str(value), self.revision)
+        self.dataChanged.emit(index, index, [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole])
+        self.request_edit.emit(row, column, text, self.revision)
         return True
 
     def receive_page(self, token, page):
@@ -131,16 +154,22 @@ class CsvTableModel(QAbstractTableModel):
             self.page_settled.emit()
             return
         self.revision = page.revision
+        old_header = self.header
         self.header = page.header
         columns = max([len(page.header), *(len(row.fields) for row in page.rows)], default=0)
         if columns > self.columns:
             self.beginInsertColumns(QModelIndex(), self.columns, columns - 1)
             self.columns = columns
             self.endInsertColumns()
-        if self.columns:
+        elif page.start == 0 and page.complete and columns < self.columns:
+            self.beginRemoveColumns(QModelIndex(), columns, self.columns - 1)
+            self.columns = columns
+            self.endRemoveColumns()
+        if self.columns and self.header != old_header:
             self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self.columns - 1)
         for row in page.rows:
             number = row.number - 1
+            self.stale.discard(number)
             previous = self.cache.pop(number, None)
             if previous is not None:
                 self.cache_bytes -= _record_weight(previous)
@@ -149,14 +178,24 @@ class CsvTableModel(QAbstractTableModel):
             # A single preview can exceed the byte budget after replacement
             # decoding; keeping it avoids an endless request/eviction cycle.
             while len(self.cache) > 1 and (len(self.cache) > MAX_CACHE_ROWS or self.cache_bytes > MAX_CACHE_BYTES):
-                _, old = self.cache.popitem(last=False)
+                old_key, old = self.cache.popitem(last=False)
+                self.stale.discard(old_key)
                 self.cache_bytes -= _record_weight(old)
-        if token[3] and page.start == self.known:
-            if page.rows:
-                self.beginInsertRows(QModelIndex(), self.known, self.known + len(page.rows) - 1)
-                self.known += len(page.rows)
-                self.endInsertRows()
-            self.complete = page.complete
+        end_row = page.start + len(page.rows)
+        if end_row > self.known and ((token[3] and page.start == self.known) or
+                                     (page.complete and page.start <= self.known)):
+            self.beginInsertRows(QModelIndex(), self.known, end_row - 1)
+            self.known = end_row
+            self.endInsertRows()
+        elif page.complete and end_row < self.known:
+            self.beginRemoveRows(QModelIndex(), end_row, self.known - 1)
+            self.known = end_row
+            self.endRemoveRows()
+            for key in [row for row in self.cache if row >= end_row]:
+                self.stale.discard(key)
+                self.cache_bytes -= _record_weight(self.cache.pop(key))
+        if page.complete and end_row >= self.known:
+            self.complete = True
         if self.known and self.columns:
             first = min(page.start, self.known - 1)
             last = min(self.known - 1, page.start + MAX_PAGE_ROWS - 1)
@@ -173,22 +212,38 @@ class CsvTableModel(QAbstractTableModel):
 
     def edit_failed(self, message):
         self.editing = False
+        if self._edit_backup is not None:
+            row, record = self._edit_backup
+            self._edit_backup = None
+            previous = self.cache.get(row)
+            if previous is not None:
+                self.cache_bytes += _record_weight(record) - _record_weight(previous)
+                self.cache[row] = record
+                if row < self.known and self.columns:
+                    self.dataChanged.emit(self.index(row, 0), self.index(row, self.columns - 1))
         self.error.emit(message)
 
     def reset_revision(self, revision):
         if revision == self.revision:
             return
-        self.beginResetModel()
         self.epoch += 1
         self.revision = revision
-        self.header = ()
-        self.columns = self.known = 0
         self.complete = self.failed = self.editing = False
-        self.cache.clear()
-        self.cache_bytes = 0
+        self._edit_backup = None
         self.pending.clear()
-        self.endResetModel()
-        self.fetchMore()
+        self.stale = set(self.cache)
+        if not self.known:
+            self.fetchMore()
+            return
+        starts = []
+        for row in reversed(self.cache):
+            start = (row // MAX_PAGE_ROWS) * MAX_PAGE_ROWS
+            if start not in starts:
+                starts.append(start)
+                if len(starts) == 2:
+                    break
+        for start in starts or [0]:
+            self._request(start)
 
 
 class CsvTableView(QTableView):
@@ -197,6 +252,7 @@ class CsvTableView(QTableView):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
         self.pending_lines = 0
         self._wheel_remainder = 0.0
@@ -280,7 +336,7 @@ class CsvTableView(QTableView):
             ranges = self.selectionModel().selection()
             cells = sum(item.width() * item.height() for item in ranges)
             if cells > MAX_COPY_CELLS:
-                self.copy_error.emit("복사할 셀이 너무 많습니다.")
+                self.copy_error.emit(tr("복사할 셀이 너무 많습니다."))
                 return
             selected = self.selectionModel().selectedIndexes()
             if not selected:
@@ -290,7 +346,7 @@ class CsvTableView(QTableView):
             left = min(index.column() for index in selected)
             right = max(index.column() for index in selected)
             if (bottom - top + 1) * (right - left + 1) > MAX_COPY_CELLS:
-                self.copy_error.emit("복사할 범위가 너무 큽니다.")
+                self.copy_error.emit(tr("복사할 범위가 너무 큽니다."))
                 return
             selected_keys = {(index.row(), index.column()) for index in selected}
             lines = []
@@ -301,16 +357,16 @@ class CsvTableView(QTableView):
                     try:
                         value = self.model().copy_value(self.model().index(row, column)) if (row, column) in selected_keys else ""
                     except ValueError as exc:
-                        self.copy_error.emit(str(exc))
+                        self.copy_error.emit(error_text(exc))
                         return
                     if value is None:
-                        self.copy_error.emit("셀을 불러온 후 다시 복사하세요.")
+                        self.copy_error.emit(tr("셀을 불러온 후 다시 복사하세요."))
                         return
                     if len(selected) > 1 and any(character in value for character in ('\t', '\r', '\n', '"')):
                         value = '"' + value.replace('"', '""') + '"'
                     length += len(value.encode("utf-8")) + 1
                     if length > MAX_COPY_BYTES:
-                        self.copy_error.emit("복사할 내용이 너무 큽니다.")
+                        self.copy_error.emit(tr("복사할 내용이 너무 큽니다."))
                         return
                     values.append(value)
                 lines.append("\t".join(values))

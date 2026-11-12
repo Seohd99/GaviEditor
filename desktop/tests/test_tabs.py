@@ -470,3 +470,223 @@ def test_close_cancels_deferred_registration(tmp_path, monkeypatch):
         second.close()
         first._registration_pool.shutdown(wait=True)
         second._registration_pool.shutdown(wait=True)
+
+
+def _close_editor(window):
+    window.close()
+    window._registration_pool.shutdown(wait=True)
+    for session in window._retired:
+        session.pool.shutdown(wait=True)
+
+
+def _open_in(app, window, path, tabs=None):
+    target = tabs if tabs is not None else window.active_tabs()
+    count = target.count()
+    window.open_file(path, tabs)
+    wait_for(app, lambda: target.count() == count + 1 and target.currentWidget().first_page)
+    return target.currentWidget()
+
+
+def test_split_view_shows_two_documents_side_by_side_without_reopening(tmp_path, monkeypatch):
+    from gavi_desktop import app as app_module
+    from gavi_desktop import fallback
+
+    monkeypatch.setattr(app_module, "file_reader", lambda path, monitor=None: fallback.FileReader(path))
+    paths = []
+    for name in ("left", "right", "third"):
+        path = tmp_path / f"{name}.txt"
+        path.write_bytes(f"{name}\n".encode() * 3)
+        paths.append(path)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.resize(1000, 700)
+    window.show()
+    try:
+        left = _open_in(app, window, paths[0])
+        right = _open_in(app, window, paths[1])
+        readers = (left.reader, right.reader)
+        generations = (left.generation, right.generation)
+        assert not window.split_tabs.isVisible()
+        window.split_action.trigger()
+        app.processEvents()
+        assert window.is_split() and window.split_action.isChecked()
+        assert [window.tabs.widget(i) for i in range(window.tabs.count())] == [left]
+        assert [window.split_tabs.widget(i) for i in range(window.split_tabs.count())] == [right]
+        assert left.isVisible() and right.isVisible()
+        sizes = window.splitter.sizes()
+        assert abs(sizes[0] - sizes[1]) <= 1, sizes
+        wait_for(app, lambda: left.viewer.lines[:1] == ("left",) and right.viewer.lines[:1] == ("right",))
+        # Moving between panes only resizes the view; the file is not reopened.
+        assert (left.reader, right.reader) == readers
+        assert (left.generation, right.generation) == generations
+        assert window.active_tabs() is window.split_tabs and window.current_session() is right
+        left.viewer.setFocus()
+        app.processEvents()
+        if QApplication.focusWidget() is left.viewer:
+            assert window.current_session() is left
+        window._set_active_tabs(window.split_tabs)
+        third = _open_in(app, window, paths[2])
+        assert window.tabs_of(third) is window.split_tabs and window.split_tabs.count() == 2
+        window.open_file(paths[0])
+        wait_for(app, lambda: window.current_session() is left)
+        assert window.active_tabs() is window.tabs and window.tabs.count() == 1
+        QTest.keyClick(window, Qt.Key.Key_W, Qt.KeyboardModifier.ControlModifier)
+        app.processEvents()
+        assert window.tabs.count() == 0 and window.split_tabs.count() == 2
+        assert window._pane_parts[window.tabs][2].isVisible()
+        window.split_action.trigger()
+        app.processEvents()
+        assert not window.is_split() and not window.split_tabs.isVisible()
+        assert [window.tabs.widget(i) for i in range(window.tabs.count())] == [right, third]
+        assert window.active_tabs() is window.tabs
+        assert not window._pane_parts[window.tabs][2].isVisible()
+        assert (right.reader, right.generation) == (readers[1], generations[1])
+    finally:
+        _close_editor(window)
+
+
+def test_split_view_targets_panes_for_open_drop_and_move(tmp_path, monkeypatch):
+    from gavi_desktop import app as app_module
+    from gavi_desktop import fallback
+
+    monkeypatch.setattr(app_module, "file_reader", lambda path, monitor=None: fallback.FileReader(path))
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_bytes(b"first\n")
+    second.write_bytes(b"second\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.resize(1000, 700)
+    window.show()
+    try:
+        session = _open_in(app, window, first)
+        window.set_split(True)
+        app.processEvents()
+        # A single tab stays left; the empty right pane becomes the target.
+        assert window.tabs.count() == 1 and window.split_tabs.count() == 0
+        assert window.active_tabs() is window.split_tabs
+        hint = window._pane_parts[window.split_tabs][2]
+        assert hint.isVisible()
+        center = hint.mapTo(window, hint.rect().center())
+        assert window._tabs_at(center) is window.split_tabs
+        viewer = session.viewer
+        assert window._tabs_at(viewer.mapTo(window, viewer.rect().center())) is window.tabs
+        other = _open_in(app, window, second, window._tabs_at(center))
+        assert window.tabs_of(other) is window.split_tabs and not hint.isVisible()
+        window.equalize_split()
+        sizes = window.splitter.sizes()
+        assert abs(sizes[0] - sizes[1]) <= 1, sizes
+        window._set_active_tabs(window.tabs)
+        window.move_current_to_other_side()
+        assert window.tabs.count() == 0 and window.split_tabs.count() == 2
+        assert window.current_session() is session and window.active_tabs() is window.split_tabs
+        assert window.split_tabs.tabToolTip(window.split_tabs.indexOf(session)) == str(first.resolve())
+        window.close()
+        assert window.tabs.count() == 0 and window.split_tabs.count() == 0
+        assert list(window.registry) == []
+    finally:
+        _close_editor(window)
+
+
+def test_merging_split_keeps_panes_while_table_cell_is_being_edited(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gavi_desktop import app as app_module
+    from gavi_desktop import fallback
+
+    monkeypatch.setattr(app_module, "file_reader", lambda path, monitor=None: fallback.FileReader(path))
+    warnings = []
+    monkeypatch.setattr(app_module.QMessageBox, "warning", lambda *args: warnings.append(args))
+    first, second = tmp_path / "first.txt", tmp_path / "second.txt"
+    first.write_bytes(b"first\n")
+    second.write_bytes(b"second\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        _open_in(app, window, first)
+        right = _open_in(app, window, second)
+        window.set_split(True)
+        assert window.tabs_of(right) is window.split_tabs
+        right.csv_view = SimpleNamespace(commit_editor=lambda: False)
+        window.split_action.trigger()
+        assert warnings and window.is_split() and window.split_action.isChecked()
+        assert window.tabs_of(right) is window.split_tabs and window.split_tabs.isVisible()
+        right.csv_view = None
+        window.split_action.trigger()
+        assert not window.is_split() and window.tabs.count() == 2
+    finally:
+        _close_editor(window)
+
+
+def test_dragging_tabs_between_split_panes_moves_documents(tmp_path, monkeypatch):
+    from gavi_desktop import app as app_module
+    from gavi_desktop import fallback
+
+    monkeypatch.setattr(app_module, "file_reader", lambda path, monitor=None: fallback.FileReader(path))
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.resize(1000, 700)
+    window.show()
+    try:
+        paths = []
+        for name in ("l1", "l2", "r1", "r2"):
+            path = tmp_path / f"{name}.txt"
+            path.write_bytes(f"{name}\n".encode())
+            paths.append(path)
+        l1 = _open_in(app, window, paths[0], window.tabs)
+        l2 = _open_in(app, window, paths[1], window.tabs)
+        window.set_split(True)
+        # Move l2 back to the left so we start with 2 tabs on each side.
+        window.move_current_to_other_side()
+        r1 = _open_in(app, window, paths[2], window.split_tabs)
+        r2 = _open_in(app, window, paths[3], window.split_tabs)
+        assert [window.tabs.widget(i) for i in range(window.tabs.count())] == [l1, l2]
+        assert [window.split_tabs.widget(i) for i in range(window.split_tabs.count())] == [r1, r2]
+        readers = (l1.reader, l2.reader, r1.reader, r2.reader)
+        generations = (l1.generation, l2.generation, r1.generation, r2.generation)
+
+        left_bar = window.tabs.tabBar()
+        right_bar = window.split_tabs.tabBar()
+
+        # Drag l1 from the left tab bar and drop between r1 and r2 on the right tab bar.
+        start = left_bar.tabRect(0).center()
+        r2_rect = right_bar.tabRect(1)
+        drop_between = left_bar.mapFromGlobal(right_bar.mapToGlobal(r2_rect.topLeft()))
+        QTest.mousePress(left_bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+        QTest.mouseMove(left_bar, drop_between)
+        assert window._drag_badge.isVisible() and window._drag_badge.text() == "l1.txt"
+        assert window._drop_indicator.isVisible()
+        QTest.mouseRelease(left_bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, drop_between)
+        app.processEvents()
+        assert not window._drag_badge.isVisible() and not window._drop_indicator.isVisible()
+        assert [window.tabs.widget(i) for i in range(window.tabs.count())] == [l2]
+        assert [window.split_tabs.widget(i) for i in range(window.split_tabs.count())] == [r1, l1, r2]
+        assert window.current_session() is l1 and window.active_tabs() is window.split_tabs
+        assert window.split_tabs.tabToolTip(1) == str(paths[0].resolve())
+
+        # Drag l2 into the right viewer area: left pane becomes empty, l2 appends to the right.
+        start = left_bar.tabRect(0).center()
+        drop_viewer = left_bar.mapFromGlobal(l1.viewer.mapToGlobal(l1.viewer.rect().center()))
+        QTest.mousePress(left_bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+        QTest.mouseMove(left_bar, drop_viewer)
+        QTest.mouseRelease(left_bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, drop_viewer)
+        app.processEvents()
+        assert window.tabs.count() == 0 and window._pane_parts[window.tabs][2].isVisible()
+        assert [window.split_tabs.widget(i) for i in range(window.split_tabs.count())] == [r1, l1, r2, l2]
+
+        # Drag r2 from the right tab bar onto the empty left pane hint.
+        hint = window._pane_parts[window.tabs][2]
+        start = right_bar.tabRect(2).center()
+        drop_empty = right_bar.mapFromGlobal(hint.mapToGlobal(hint.rect().center()))
+        QTest.mousePress(right_bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+        QTest.mouseMove(right_bar, drop_empty)
+        QTest.mouseRelease(right_bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, drop_empty)
+        app.processEvents()
+        assert [window.tabs.widget(i) for i in range(window.tabs.count())] == [r2]
+        assert [window.split_tabs.widget(i) for i in range(window.split_tabs.count())] == [r1, l1, l2]
+        assert not hint.isVisible()
+        assert window.current_session() is r2 and window.active_tabs() is window.tabs
+        assert (l1.reader, l2.reader, r1.reader, r2.reader) == readers
+        assert (l1.generation, l2.generation, r1.generation, r2.generation) == generations
+    finally:
+        _close_editor(window)

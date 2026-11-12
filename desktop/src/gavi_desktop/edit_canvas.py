@@ -26,6 +26,7 @@ class EditCanvas(QAbstractScrollArea):
     seek_requested = Signal(int)
     painted = Signal()
     rows_changed = Signal(int)
+    highlight_cleared = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -47,7 +48,11 @@ class EditCanvas(QAbstractScrollArea):
         self._number_layouts = OrderedDict()
         self.document_size = 0
         self.top_line = None
+        self.highlight_pattern = ""
         self.show_line_numbers = font_settings().line_numbers()
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.viewport().setMouseTracking(True)
+        self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         self.verticalScrollBar().setRange(0, 0)
         self.verticalScrollBar().valueChanged.connect(self._scrollbar_changed)
         self._row_count = 0
@@ -203,6 +208,8 @@ class EditCanvas(QAbstractScrollArea):
         if show == self.show_line_numbers:
             return False
         self.show_line_numbers = show
+        if not show:
+            self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
         self._update_horizontal_range()
         self.viewport().update()
         if self.hasFocus():
@@ -220,6 +227,27 @@ class EditCanvas(QAbstractScrollArea):
         if self.top_line != line:
             self.top_line = line
             self.viewport().update()
+
+    def set_highlight_pattern(self, pattern):
+        pattern = pattern or ""
+        if self.highlight_pattern != pattern:
+            self.highlight_pattern = pattern
+            self.viewport().update()
+
+    @staticmethod
+    def _match_spans(text, pattern):
+        if not pattern or not text:
+            return ()
+        spans = []
+        pos = 0
+        step = len(pattern)
+        while True:
+            found = text.find(pattern, pos)
+            if found < 0:
+                break
+            spans.append((found, found + step))
+            pos = found + step
+        return tuple(spans)
 
     def visible_line_labels(self):
         if self.page is None:
@@ -332,6 +360,11 @@ class EditCanvas(QAbstractScrollArea):
                     painter.drawStaticText(x, y, number)
                 painter.save()
                 painter.setClipRect(QRect(text_origin, y, max(0, self.viewport().width() - text_origin), height))
+                if self.highlight_pattern and (composition is None or composition[0] != row):
+                    for left, right in self._match_spans(line.text, self.highlight_pattern):
+                        x1 = text_x + metrics.horizontalAdvance(line.text[:left])
+                        x2 = text_x + metrics.horizontalAdvance(line.text[:right])
+                        painter.fillRect(x1, y, max(1, x2 - x1), height, self.palette().highlight())
                 a = max(start, line.offsets[0])
                 b = min(end, line.offsets[-1])
                 if a < b and (composition is None or composition[0] != row):
@@ -399,6 +432,9 @@ class EditCanvas(QAbstractScrollArea):
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
+            if self.highlight_pattern:
+                self.set_highlight_pattern("")
+                self.highlight_cleared.emit()
             offset = self._offset_at(event.position().toPoint())
             if offset is not None:
                 self._drag_anchor = self.anchor if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else offset
@@ -407,7 +443,13 @@ class EditCanvas(QAbstractScrollArea):
         else:
             super().mousePressEvent(event)
 
+    def _update_cursor(self, x):
+        shape = Qt.CursorShape.IBeamCursor if x >= self.text_origin() - 8 else Qt.CursorShape.ArrowCursor
+        if self.viewport().cursor().shape() != shape:
+            self.viewport().setCursor(shape)
+
     def mouseMoveEvent(self, event):
+        self._update_cursor(event.position().x())
         if self._drag_anchor is not None and event.buttons() & Qt.MouseButton.LeftButton:
             offset = self._offset_at(event.position().toPoint())
             if offset is not None:
@@ -475,6 +517,14 @@ class EditCanvas(QAbstractScrollArea):
                 self.command.emit(commands[key], shift)
                 event.accept()
                 return
+            if key == Qt.Key.Key_Escape:
+                if self.highlight_pattern:
+                    self.set_highlight_pattern("")
+                    self.highlight_cleared.emit()
+                    event.accept()
+                    return
+                super().keyPressEvent(event)
+                return
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Tab):
                 if key == Qt.Key.Key_Tab:
                     self.command.emit("insert", "\t")
@@ -482,8 +532,10 @@ class EditCanvas(QAbstractScrollArea):
                     self.command.emit("newline", None)
                 event.accept()
                 return
-            if event.text() and not modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
-                self.command.emit("insert", event.text())
+            text = event.text()
+            if (text and not modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier)
+                    and not any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)):
+                self.command.emit("insert", text)
                 event.accept()
                 return
         super().keyPressEvent(event)

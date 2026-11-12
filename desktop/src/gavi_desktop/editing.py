@@ -10,6 +10,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from .i18n import error_text, tr
 from .model import MAX_READ
 
 SCAN_CHUNK = 64 * 1024
@@ -245,7 +246,7 @@ class EditingSession:
             except OSError as exc:
                 if not committed:
                     raise
-                return f"편집은 적용했지만 임시 파일을 정리하지 못했습니다: {directory}: {exc}"
+                return tr("편집은 적용했지만 임시 파일을 정리하지 못했습니다: {path}: {error}", path=directory, error=error_text(exc))
         return None
 
     def _record_replacement(self, before, position):
@@ -265,9 +266,9 @@ class EditingSession:
     def ime_replace(self, text, relative_start, length, revision, anchor, caret):
         """Apply an IME replacement in UTF-16 units as one bounded undo edit."""
         if self.document.revision != revision or self.selection != Selection(anchor, caret):
-            raise ValueError("입력 위치가 변경되어 IME 교체를 적용하지 않았습니다.")
+            raise ValueError(tr("입력 위치가 변경되어 IME 교체를 적용하지 않았습니다."))
         if not isinstance(text, str) or not -4096 <= relative_start <= 4096 or not 0 <= length <= 4096:
-            raise ValueError("IME 교체 범위가 너무 큽니다.")
+            raise ValueError(tr("IME 교체 범위가 너무 큽니다."))
         first, last = self.selection.bounds
         left = max(self.start_offset, first - 16384)
         right = min(self.document.size, last + 16384)
@@ -278,7 +279,7 @@ class EditingSession:
         prefix = self.document.read(left, first - left)
         suffix = self.document.read(last, right - last)
         if len(prefix) != first - left or len(suffix) != right - last:
-            raise OSError("IME 주변 텍스트를 읽지 못했습니다.")
+            raise OSError(tr("IME 주변 텍스트를 읽지 못했습니다."))
         before = prefix.decode("utf-8", errors="strict")
         after = suffix.decode("utf-8", errors="strict")
         context = before + after
@@ -292,13 +293,13 @@ class EditingSession:
             if units in wanted:
                 byte_at[units] = byte_count
         if any(index not in byte_at for index in wanted):
-            raise ValueError("IME 교체 범위가 문자 경계 또는 주변 범위를 벗어났습니다.")
+            raise ValueError(tr("IME 교체 범위가 문자 경계 또는 주변 범위를 벗어났습니다."))
         replace_start, replace_end = (byte_at[index] for index in wanted)
         join = len(prefix)
         for index in (replace_start, replace_end):
             position = left + index if index < join else last + index - join
             if index != join and not is_boundary(self.document, position):
-                raise ValueError("IME 교체 범위가 줄바꿈 경계를 나눕니다.")
+                raise ValueError(tr("IME 교체 범위가 줄바꿈 경계를 나눕니다."))
         start = left + min(replace_start, join)
         end = last + max(0, replace_end - join)
         virtual = prefix + suffix
@@ -306,7 +307,7 @@ class EditingSession:
         following = virtual[replace_end:max(replace_end, join)]
         inserted = preceding + text.encode("utf-8", errors="strict") + following
         if len(inserted) > MAX_READ:
-            raise ValueError("IME 입력이 너무 깁니다.")
+            raise ValueError(tr("IME 입력이 너무 깁니다."))
         if start == end and not inserted:
             return
         old_selection = self.selection
@@ -332,14 +333,14 @@ class EditingSession:
     def copy(self):
         start, end = self.selection.bounds
         if end - start > MAX_CLIPBOARD_BYTES:
-            raise ValueError("클립보드 복사는 64 MiB까지 지원합니다.")
+            raise ValueError(tr("클립보드 복사는 64 MiB까지 지원합니다."))
         decoder = codecs.getincrementaldecoder("utf-8")(errors="strict")
         parts = []
         while start < end:
             count = min(SCAN_CHUNK, end - start)
             data = self.document.read(start, count)
             if len(data) != count:
-                raise OSError("클립보드 복사 중 읽기가 중단되었습니다.")
+                raise OSError(tr("클립보드 복사 중 읽기가 중단되었습니다."))
             start += count
             parts.append(decoder.decode(data, final=start == end))
         return "".join(parts)

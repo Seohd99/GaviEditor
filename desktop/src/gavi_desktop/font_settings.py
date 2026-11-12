@@ -12,6 +12,8 @@ from pathlib import Path
 from PySide6.QtCore import QCoreApplication, QObject, QSettings, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QFontDatabase
 
+from .i18n import DEFAULT_LANGUAGE, LANGUAGES
+
 MIN_POINT_SIZE = 6
 MAX_POINT_SIZE = 72
 FALLBACK_POINT_SIZE = 10
@@ -138,12 +140,14 @@ class FontSettings(QObject):
 
     changed = Signal(QFont)
     line_numbers_changed = Signal(bool)
+    language_changed = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._default = default_font()
         self._font = QFont(self._default)
         self._line_numbers = True
+        self._language = DEFAULT_LANGUAGE
         self.load_problems = ()
         self.last_save_error = None
         self.wheel = WheelZoom()
@@ -214,6 +218,20 @@ class FontSettings(QObject):
     def restore_defaults(self):
         return self.set_font(self.default())
 
+    def language(self):
+        """The saved UI language; it applies from the next start."""
+        return self._language
+
+    def set_language(self, code):
+        if code not in LANGUAGES:
+            raise ValueError(f"unsupported language: {code}")
+        if code == self._language:
+            return False
+        self._language = code
+        self._save_timer.start()
+        self.language_changed.emit(code)
+        return True
+
     def line_numbers(self):
         return self._line_numbers
 
@@ -240,6 +258,7 @@ class FontSettings(QObject):
         settings = self._settings()
         font = QFont(self._default)
         line_numbers = True
+        language = DEFAULT_LANGUAGE
         problems = []
         if settings.status() != QSettings.Status.NoError:
             problems.append("settings")
@@ -251,6 +270,12 @@ class FontSettings(QObject):
                     problems.append("show_line_numbers")
                 else:
                     line_numbers = parsed
+            value = settings.value(f"{_VIEW_GROUP}/language")
+            if value is not None:
+                if isinstance(value, str) and value.strip() in LANGUAGES:
+                    language = value.strip()
+                else:
+                    problems.append("language")
             settings.beginGroup(_GROUP)
             values = {key: settings.value(key) for key in ("font_family", "font_size", "font_weight", "font_italic")}
             settings.endGroup()
@@ -269,6 +294,7 @@ class FontSettings(QObject):
         self.load_problems = tuple(problems)
         self._font = font
         self._line_numbers = line_numbers
+        self._language = language
         return not problems
 
     def save(self):
@@ -281,6 +307,7 @@ class FontSettings(QObject):
         settings.setValue("font_italic", self._font.italic())
         settings.endGroup()
         settings.setValue(f"{_VIEW_GROUP}/show_line_numbers", self._line_numbers)
+        settings.setValue(f"{_VIEW_GROUP}/language", self._language)
         settings.sync()
         # A malformed file is rewritten with valid values and still reports
         # FormatError from its initial read, so only access errors fail.

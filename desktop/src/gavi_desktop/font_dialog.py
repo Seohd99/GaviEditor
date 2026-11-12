@@ -16,7 +16,9 @@ from PySide6.QtWidgets import (
 )
 
 from .font_settings import MAX_POINT_SIZE, MIN_POINT_SIZE
+from .i18n import tr
 
+# Sample text (not UI wording): Korean and Latin glyphs in both languages.
 PREVIEW_TEXT = (
     "가나다라마바사 아자차카타파하 다람쥐 헌 쳇바퀴에 타고파\n"
     "The quick brown fox jumps over the lazy dog.\n"
@@ -28,19 +30,19 @@ PREVIEW_TEXT = (
 class FontSettingsDialog(QDialog):
     def __init__(self, settings, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("글꼴 설정")
+        self.setWindowTitle(tr("글꼴 설정"))
         self.settings = settings
         self.candidate = settings.font()
         self.family = QFontComboBox(self)
         self.family.setEditable(False)
-        self.monospace_only = QCheckBox("고정폭 글꼴만 표시", self)
+        self.monospace_only = QCheckBox(tr("고정폭 글꼴만 표시"), self)
         self.size = QSpinBox(self)
         self.size.setRange(MIN_POINT_SIZE, MAX_POINT_SIZE)
         self.size.setSuffix(" pt")
-        self.smaller = QPushButton("작게", self)
-        self.larger = QPushButton("크게", self)
-        self.bold = QCheckBox("굵게", self)
-        self.italic = QCheckBox("기울임꼴", self)
+        self.smaller = QPushButton(tr("작게"), self)
+        self.larger = QPushButton(tr("크게"), self)
+        self.bold = QCheckBox(tr("굵게"), self)
+        self.italic = QCheckBox(tr("기울임꼴"), self)
         self.preview = QPlainTextEdit(self)
         self.preview.setReadOnly(True)
         self.preview.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
@@ -49,10 +51,10 @@ class FontSettingsDialog(QDialog):
         self.buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Apply |
             QDialogButtonBox.StandardButton.Cancel | QDialogButtonBox.StandardButton.RestoreDefaults, self)
-        for button, text in ((QDialogButtonBox.StandardButton.Ok, "확인"),
-                             (QDialogButtonBox.StandardButton.Apply, "적용"),
-                             (QDialogButtonBox.StandardButton.Cancel, "취소"),
-                             (QDialogButtonBox.StandardButton.RestoreDefaults, "기본값 복원")):
+        for button, text in ((QDialogButtonBox.StandardButton.Ok, tr("확인")),
+                             (QDialogButtonBox.StandardButton.Apply, tr("적용")),
+                             (QDialogButtonBox.StandardButton.Cancel, tr("취소")),
+                             (QDialogButtonBox.StandardButton.RestoreDefaults, tr("기본값 복원"))):
             self.buttons.button(button).setText(text)
 
         size_row = QHBoxLayout()
@@ -64,10 +66,10 @@ class FontSettingsDialog(QDialog):
         style_row.addWidget(self.italic)
         style_row.addStretch(1)
         form = QFormLayout()
-        form.addRow("글꼴", self.family)
+        form.addRow(tr("글꼴"), self.family)
         form.addRow("", self.monospace_only)
-        form.addRow("크기", size_row)
-        form.addRow("스타일", style_row)
+        form.addRow(tr("크기"), size_row)
+        form.addRow(tr("스타일"), style_row)
         layout = QVBoxLayout(self)
         layout.addLayout(form)
         layout.addWidget(self.preview, 1)
@@ -139,9 +141,9 @@ class FontSettingsDialog(QDialog):
     def apply(self):
         self.settings.set_font(self.candidate)
         if not self.settings.flush():
-            QMessageBox.warning(self, "글꼴 설정",
-                                "글꼴은 적용했지만 설정 파일에 저장하지 못했습니다.\n"
-                                f"{self.settings.last_save_error}")
+            QMessageBox.warning(self, tr("글꼴 설정"),
+                                tr("글꼴은 적용했지만 설정 파일에 저장하지 못했습니다.\n{path}",
+                                   path=self.settings.last_save_error))
             return False
         return True
 

@@ -242,3 +242,49 @@ def test_edit_input_cancels_stale_background_position(monkeypatch):
     finally:
         controller.close()
         controller.wait()
+
+
+def test_text_area_shows_ibeam_cursor_while_gutter_and_table_use_arrow_cursor():
+    from gavi_desktop.app import Viewer
+    from gavi_desktop.csv_table import CsvTableView
+
+    app = QApplication.instance() or QApplication([])
+    viewer = Viewer()
+    viewer.resize(500, 200)
+    viewer.show()
+    canvas = EditCanvas(viewer.viewport())
+    canvas.resize(500, 200)
+    canvas.hide()
+    table = CsvTableView(viewer.viewport())
+    table.resize(500, 200)
+    table.hide()
+    try:
+        for widget in (viewer, canvas):
+            if widget is canvas:
+                canvas.show()
+            widget.set_line_numbers(True)
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+            assert widget.verticalScrollBar().cursor().shape() == Qt.CursorShape.ArrowCursor
+            assert widget.horizontalScrollBar().cursor().shape() == Qt.CursorShape.ArrowCursor
+            QTest.mouseMove(widget.viewport(), QPoint(2, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+            QTest.mouseMove(widget.viewport(), QPoint(widget.text_origin() + 10, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+            QTest.mouseMove(widget.viewport(), QPoint(2, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+            widget.set_line_numbers(False)
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+            QTest.mouseMove(widget.viewport(), QPoint(2, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+        canvas.hide()
+        table.show()
+        assert table.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+        assert table.verticalScrollBar().cursor().shape() == Qt.CursorShape.ArrowCursor
+    finally:
+        viewer.close()
+        app.processEvents()
+

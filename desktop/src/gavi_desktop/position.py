@@ -4,6 +4,7 @@ import re
 from bisect import bisect_right
 
 from .editing import _unit_length, is_boundary
+from .i18n import N_
 
 CHUNK = 64 * 1024
 _NEWLINES = re.compile(rb"\r\n|\r|\n")
@@ -29,11 +30,11 @@ def sample_newlines(document, revision, cancelled=lambda: False, limit=64 * 1024
     found = {match.group() for match in _NEWLINES.finditer(data) if match.start() < limit}
     names = {b"\n": "LF", b"\r\n": "CRLF", b"\r": "CR"}
     if len(found) > 1:
-        result = "혼합"
+        result = N_("혼합")
     elif found:
         result = names[found.pop()]
     else:
-        result = "없음" if size <= limit else "미확인"
+        result = N_("없음") if size <= limit else N_("미확인")
     return result, size <= limit
 
 

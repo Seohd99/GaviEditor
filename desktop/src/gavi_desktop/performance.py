@@ -8,6 +8,8 @@ from collections import deque
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
+from .i18n import tr
+
 SAMPLE_LABELS = {
     "paint_ms": "Paint",
     "frame_interval_ms": "Frame interval",
@@ -139,17 +141,17 @@ class PerformanceOverlay(QWidget):
         for name, label in SAMPLE_LABELS.items():
             stats = snapshot["samples"][name]
             if stats is None:
-                rows.append(f"{label}: 미측정")
+                rows.append(tr("{label}: 미측정", label=label))
             else:
                 unit = " ms" if name.endswith("_ms") else ""
                 rows.append(f"{label}: {stats['latest']:.2f}{unit}  "
                             f"P95 {stats['p95']:.2f}{unit}  P99 {stats['p99']:.2f}{unit}")
         for name, label in COUNTER_LABELS.items():
             value = snapshot["counts"][name]
-            rows.append(f"{label}: {'미측정' if value is None else value}")
+            rows.append(f"{label}: {tr('미측정') if value is None else value}")
         hits = snapshot["counts"]["cache_hits"]
         misses = snapshot["counts"]["cache_misses"]
-        rate = "미측정"
+        rate = tr("미측정")
         if hits is not None and misses is not None and hits + misses:
             rate = f"{100 * hits / (hits + misses):.1f}%"
         rows.append(f"Cache hit rate: {rate}")
