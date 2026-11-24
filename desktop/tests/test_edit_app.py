@@ -1692,7 +1692,8 @@ def test_edit_line_numbers_follow_viewport_without_moving_caret(tmp_path, monkey
         wait_for(app, lambda: pane.edit_canvas.top_line == 101)
         assert pane.edit_canvas.visible_line_labels()[:3] == ("101", "102", "103")
         assert pane.edit_canvas.caret == 0
-        assert "1줄 1열" in pane.statusBar().currentMessage()
+        # The top line number comes with the page; the caret status follows from the worker.
+        wait_for(app, lambda: "1줄 1열" in pane.statusBar().currentMessage())
         monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
         top = pane.edit_canvas.page.lines[0].offsets[0]
         pane._edit_select(top + 3, top + 3, pane.edit_canvas.page.revision)

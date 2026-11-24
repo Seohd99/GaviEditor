@@ -220,7 +220,9 @@ def test_preedit_layout_honors_selection_format_and_utf16_cursor_without_editing
     assert applied[0].format.background().color() == QColor("yellow")
     assert applied[0].format.fontUnderline()
     assert canvas._preedit_cursor == (2, True, QColor("blue"))
-    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorRectangle) == composition[2]
+    # Painting uses viewport coordinates; Qt expects the focus widget's.
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorRectangle) == composition[2].translated(
+        canvas.viewport().pos())
     assert not commands
     hidden = [QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.Cursor, 0, 0)]
     QApplication.sendEvent(canvas, QInputMethodEvent("한", hidden))
@@ -232,7 +234,7 @@ def test_preedit_layout_honors_selection_format_and_utf16_cursor_without_editing
     app.processEvents()
 
 
-def test_controller_serializes_rapid_input_and_rejects_stale_selection():
+def test_controller_serializes_rapid_input_maps_own_edits_and_rejects_unknown_revisions():
     core = pytest.importorskip("gavi_core")
     if not hasattr(core, "EditableDocument"):
         pytest.skip("editable native extension not built")
@@ -250,9 +252,29 @@ def test_controller_serializes_rapid_input_and_rejects_stale_selection():
     wait_for(app, lambda: len(updates) >= 4 and controller.idle())
     assert updates[-1][0].lines[0].text == "abc"
     assert updates[-1][1] == Selection(3, 3)
+    abc_revision = updates[-1][0].revision
+    # A page from before the typing: the click at its caret stays after the
+    # typed text instead of being rejected or splitting the input order.
     controller.select(0, 0, revision)
-    wait_for(app, lambda: bool(errors))
-    assert "변경" in errors[-1]
+    wait_for(app, lambda: controller.idle() and updates[-1][1] == Selection(3, 3))
+    controller.select(1, 1, abc_revision)
+    controller.command("insert", "X")
+    # Clicked before "c" on the "abc" page; "X" was queued before the click.
+    controller.select(2, 2, abc_revision)
+    wait_for(app, lambda: controller.idle() and updates[-1][0].lines[0].text == "aXbc")
+    assert updates[-1][1] == Selection(3, 3) and not errors
+    stale = updates[-1][0].revision
+    # Undo is not a replacement this session can map: real protection stays.
+    controller.command("undo")
+    controller.select(1, 1, stale)
+    wait_for(app, lambda: bool(errors) and controller.idle())
+    assert "변경" in errors[-1] and len(errors) == 1
+    assert updates[-1][0].lines[0].text == "abc" and updates[-1][1] == Selection(1, 1)
+    # The rest of a drag on that stale page is dropped without more warnings.
+    controller.select(None, 2, stale)
+    controller.select(3, 3, 10 ** 12)
+    wait_for(app, lambda: len(errors) == 2 and controller.idle())
+    assert updates[-1][1] == Selection(1, 1)
     controller.command("undo")
     wait_for(app, lambda: updates[-1][0].lines[0].text == "ab")
     controller.close()
@@ -299,7 +321,7 @@ def test_edit_input_cancels_stale_background_position(monkeypatch):
     cancelled = threading.Event()
     controller = EditController(core.EditableDocument)
 
-    def slow_position(_document, _revision, _caret, is_cancelled, *, origin=None):
+    def slow_position(_document, _revision, _caret, is_cancelled, *, origin=None, unchanged=None):
         entered.set()
         deadline = time.monotonic() + 5
         while not is_cancelled() and time.monotonic() < deadline:

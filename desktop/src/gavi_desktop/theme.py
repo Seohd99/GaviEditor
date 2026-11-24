@@ -87,6 +87,7 @@ class Theme:
     csv_head_bg: str
     csv_head_text: str
     csv_head_border: str
+    csv_head_separator: str
     csv_grid: str
     scroll_track: str
     scroll_thumb: str
@@ -176,6 +177,7 @@ THEMES = {
         csv_head_bg="#fafafa",
         csv_head_text="#1e232c",
         csv_head_border="#cfd4dc",
+        csv_head_separator="#87909e",
         csv_grid="#eff1f4",
         scroll_track="#ffffff",
         scroll_thumb="#c9ced6",
@@ -240,6 +242,7 @@ THEMES = {
         csv_head_bg="#f9f7f3",
         csv_head_text="#3b3126",
         csv_head_border="#d5ccbe",
+        csv_head_separator="#968671",
         csv_grid="#efeae0",
         scroll_track="#fdfcfa",
         scroll_thumb="#cfc6b8",
@@ -304,6 +307,7 @@ THEMES = {
         csv_head_bg="#f8fafd",
         csv_head_text="#1e293b",
         csv_head_border="#ccd5e3",
+        csv_head_separator="#818fa7",
         csv_grid="#edf1f7",
         scroll_track="#ffffff",
         scroll_thumb="#c4cddb",
@@ -368,6 +372,7 @@ THEMES = {
         csv_head_bg="#16191f",
         csv_head_text="#aeb7c6",
         csv_head_border="#2f3644",
+        csv_head_separator="#666f81",
         csv_grid="#242933",
         scroll_track="#1a1e25",
         scroll_thumb="#39404f",
@@ -657,6 +662,7 @@ QTableView#csvTable QHeaderView::section:horizontal {{
     color: {t.csv_head_text};
     font-weight: 600;
     border: none;
+    border-right: 2px solid {t.csv_head_separator};
     border-bottom: 2px solid {t.csv_head_border};
     padding: 5px 8px;
 }}

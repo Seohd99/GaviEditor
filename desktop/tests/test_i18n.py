@@ -23,7 +23,8 @@ SOURCE = Path(__file__).resolve().parents[1] / "src" / "gavi_desktop"
 CORE = Path(__file__).resolve().parents[2] / "core" / "src"
 HANGUL = re.compile("[\uac00-\ud7a3]")
 # Intentionally untranslated: glyph samples for the preview and layout metrics.
-ALLOWED_UNWRAPPED = {("font_dialog.py", "PREVIEW_TEXT"), ("text_geometry.py", "_METRICS_SAMPLE")}
+ALLOWED_UNWRAPPED = {("font_dialog.py", "PREVIEW_TEXT"), ("text_geometry.py", "_METRICS_SAMPLE"),
+                     ("edit_canvas.py", "_WIDE_SAMPLE")}
 
 
 def app():

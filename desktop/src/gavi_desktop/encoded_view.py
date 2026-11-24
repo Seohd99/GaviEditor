@@ -3,6 +3,7 @@
 import codecs
 import re
 from bisect import bisect_left, bisect_right
+from dataclasses import replace
 
 from .i18n import tr
 from .model import CHUNK, MAX_READ, Page, ScrollCancelled, checked_read
@@ -113,6 +114,7 @@ def read_page(reader, offset, count, encoding, limit=MAX_READ):
     pending, _ = decoder.getstate()
     if pending and begin + end < reader.size:
         end -= len(pending)
+        content = content[:len(content) - len(pending)]
     lines = re.split(r"\r\n|\r|\n", decoded)
     if decoded.endswith(("\r", "\n")):
         lines.pop()
@@ -125,7 +127,11 @@ def read_page(reader, offset, count, encoding, limit=MAX_READ):
     if (end == len(raw) and next_offset < reader.size and raw.endswith("\r".encode(encoding)) and
             checked_read(reader, next_offset, unit) == "\n".encode(encoding)):
         next_offset += unit
-    return Page(begin + pos, tuple(lines[:count]), next_offset, truncated, boundary_uncertain=uncertain)
+    lines = tuple(lines[:count])
+    first_break = bisect_right(breaks, pos)
+    line_starts = (begin + pos, *(begin + item for item in breaks[first_break:first_break + len(lines) - 1]))
+    return Page(begin + pos, lines, next_offset, truncated, boundary_uncertain=uncertain,
+                line_starts=line_starts[:len(lines)], raw=content, encoding=encoding)
 
 
 def read_viewport(reader, offset, count, encoding):
@@ -144,8 +150,7 @@ def read_viewport(reader, offset, count, encoding):
         elif begin == 0 and previous + 1 >= missing:
             page = read_page(reader, 0, count, encoding)
             clamped = True
-    return Page(page.offset, page.lines, page.next_offset, page.truncated,
-                clamped or len(page.lines) >= count or offset >= reader.size, page.boundary_uncertain)
+    return replace(page, at_end=clamped or len(page.lines) >= count or offset >= reader.size)
 
 
 def move_lines(reader, offset, lines, encoding, cancelled=None):

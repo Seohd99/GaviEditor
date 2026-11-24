@@ -63,6 +63,27 @@ class EditPage:
     # (previous revision, start byte, size change) when exactly one
     # replacement separates this page from the previously published one.
     edit: tuple[int, int, int] | None = None
+    # position.TopShift from the first row of the previously published page
+    # when the bytes between them are known, so line numbers need no rescan.
+    top_shift: object | None = None
+    # False when the view must stay put although the selection changed
+    # (select all): the canvas then does not scroll sideways to the caret.
+    follow_caret: bool = True
+
+
+def caret_row(lines, caret):
+    """Row that shows caret, as the canvas draws it, or None.
+
+    A continued row's last offset is also the next row's first offset; that
+    shared position belongs to the next row when it is present.
+    """
+    for row, line in enumerate(lines):
+        if (row + 1 < len(lines) and line.continued and
+                line.offsets[-1] == caret == lines[row + 1].offsets[0]):
+            continue
+        if line.offsets[0] <= caret <= line.offsets[-1]:
+            return row
+    return None
 
 
 def read_edit_page(document, offset, count, *, skip_bom=False):

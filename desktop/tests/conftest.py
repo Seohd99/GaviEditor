@@ -1,4 +1,27 @@
+import gc
+import os
+import sys
+from pathlib import Path
+
 import pytest
+
+windows_dir = os.environ.get("SystemRoot")
+if sys.platform == "win32" and windows_dir and os.environ.get("QT_QPA_PLATFORM", "offscreen") == "offscreen":
+    # Offscreen Qt needs an explicit font directory for Korean glyph and cursor geometry tests.
+    os.environ.setdefault("QT_QPA_FONTDIR", str(Path(windows_dir) / "Fonts"))
+
+
+@pytest.fixture(scope="module", autouse=True)
+def shutdown_qt_application():
+    """Release each test module's Qt objects while the application is alive."""
+    yield
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    app = QCoreApplication.instance()
+    if app is not None:
+        gc.collect()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        app.shutdown()
 
 
 @pytest.fixture(autouse=True)

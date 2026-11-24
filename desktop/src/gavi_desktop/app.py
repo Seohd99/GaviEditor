@@ -1,7 +1,7 @@
 import sys
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 from .documents import DocumentRegistry, RegistrationDeferred
+from .editing import MAX_CLIPBOARD_BYTES
 from .font_settings import TAB_WIDTHS, current_font, current_theme, font_settings
 from .i18n import LANGUAGES, N_, RESTART_NOTICE, error_text, tr
 from .i18n import language as ui_language
@@ -67,6 +68,18 @@ from .model import (
     read_viewport,
 )
 from .performance import PerformanceMonitor, PerformanceOverlay
+from .read_selection import (
+    COMMANDS,
+    LineMap,
+    copy_text,
+    cursor_at_x,
+    cursor_xs,
+    page_line,
+    page_row,
+    reveal_page,
+    select_word,
+    step,
+)
 from .syntax import MAX_COLOURED_LINE, language_for_path
 from .text_geometry import (
     TEXT_TOP_MARGIN,
@@ -84,6 +97,7 @@ from .theme import (
     toolbar_icon,
 )
 from .wheel import HorizontalWheel
+from .words import char_at_x
 
 SCROLL_MAX = 1_000_000
 _ORIGINAL_GET_TEXT = QInputDialog.getText
@@ -209,6 +223,28 @@ def _move_lines(reader, offset, lines, cancelled):
     return move_encoded(reader, offset, lines, encoding, cancelled)
 
 
+def _shifted_line(reader, old, old_line, new, cancelled):
+    """Line number at new from the known one at old, or None.
+
+    Counts only the line breaks between the two offsets, so scrolling keeps
+    its line numbers without waiting for the background lookup.
+    """
+    from .position import MAX_SHIFT_BYTES
+    from .view_line import line_at
+
+    if old_line is None or abs(new - old) > MAX_SHIFT_BYTES:
+        return None
+    if new == old:
+        return old_line
+    encoding = getattr(reader, "view_encoding", "utf-8")
+    try:
+        if new > old:
+            return line_at(reader, new, encoding, (old_line - 1, old), cancelled)
+        return old_line - (line_at(reader, old, encoding, (0, new), cancelled) - 1)
+    except (InterruptedError, OSError, ValueError):
+        return None
+
+
 class Bridge(QObject):
     opened = Signal(int, object, object)
     page = Signal(int, int, object, object)
@@ -226,6 +262,7 @@ class Bridge(QObject):
     syntax_ready = Signal(int, object, object)
     edit_syntax_ready = Signal(int, object, object)
     markdown_ready = Signal(int, int, object, object)
+    read_selection_done = Signal(int, str, object, object)
 
 
 class Viewer(QAbstractScrollArea):
@@ -270,6 +307,21 @@ class Viewer(QAbstractScrollArea):
         self._pending_scroll = None
         self.highlight_pattern = ""
         self.highlight_case_sensitive = True
+        # Read-only selection as source byte offsets; caret None: none yet.
+        # Mouse changes bump selection_version so a queued key result that
+        # started before them is dropped. See read_selection.
+        self.anchor = None
+        self.caret = None
+        self.selection_version = 0
+        self.text_start = 0
+        self.page = None
+        self._line_maps = OrderedDict()
+        self._cursor_x_cache = OrderedDict()
+        self._dragging = False
+        self.on_selection_key = lambda command, extend: None
+        self.on_select_all = lambda: None
+        self.on_copy = lambda: None
+        self.on_word = lambda offset: None
         self.show_line_numbers = font_settings().line_numbers()
         self.viewport().setMouseTracking(True)
         self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
@@ -294,12 +346,16 @@ class Viewer(QAbstractScrollArea):
             bar.setValue(value)
             bar.blockSignals(previous)
 
-    def set_file_size(self, size, first_offset=0):
+    def set_file_size(self, size, first_offset=0, text_start=0):
+        self.clear_selection()
+        self.page = None
+        self._line_maps.clear()
         bar = self.verticalScrollBar()
         self.size = 0
         bar.setRange(0, 0)
         self.size = size
         self._first_offset = first_offset
+        self.text_start = text_start
         self._full_line_count = None
         if not size:
             self.horizontalScrollBar().setRange(0, 0)
@@ -321,7 +377,8 @@ class Viewer(QAbstractScrollArea):
         # Page reads and horizontal valueChanged schedule the needed repaint.
         pass
 
-    def show_page(self, page):
+    def show_page(self, page, top_line=None):
+        """Show page; top_line is its first line number when the caller measured it."""
         self.boundary_uncertain = getattr(page, "boundary_uncertain", False)
         old_lines, old_truncated = self.lines, self.truncated
         old_starts = self.line_starts
@@ -329,9 +386,10 @@ class Viewer(QAbstractScrollArea):
         old_origin = self.text_origin()
         old_top_line = self.top_line
         if page.offset != self.offset:
-            self.top_line = None
+            self.top_line = top_line
         self.lines, self.offset = page.lines, page.offset
         self.line_starts = getattr(page, "line_starts", ())
+        self.page = page
         self.next_offset, self.truncated = page.next_offset, page.truncated
         self.at_end = page.at_end
         if page.offset == self._first_offset:
@@ -396,6 +454,7 @@ class Viewer(QAbstractScrollArea):
         self._widths.clear()
         self._long_widths = {}
         self._marks.clear()
+        self._cursor_x_cache.clear()
 
     def set_highlight_pattern(self, pattern, *, case_sensitive=True):
         pattern = pattern or ""
@@ -654,6 +713,11 @@ class Viewer(QAbstractScrollArea):
             mark_left, mark_right = text_dirty.left() - x, text_dirty.right() + 1 - x
             font = self.font()
         starts = self.line_starts if self._syntax is not None else ()
+        selection = self.selection_bounds()
+        if selection is not None and selection[0] == selection[1]:
+            selection = None
+        if selection is not None:
+            sel_brush = self._theme.sel_bg_color if self._theme is not None else self.palette().highlight()
         for i in range(first, last):
             y = i * height
             line = self.lines[i]
@@ -664,7 +728,17 @@ class Viewer(QAbstractScrollArea):
                 if spans:
                     paint_marks(painter, spans, x, y, height, match_brush, match_border, minimum=2)
                     painter.setPen(self.palette().text().color())
+            if selection is not None:
+                span = self._selection_span(i, *selection)
+                if span is not None:
+                    painter.fillRect(QRectF(x + span[0], y, max(1.0, span[1] - span[0]), height), sel_brush)
             self._draw_line(painter, x, y, line, start)
+        if self.caret is not None and self.hasFocus() and not text_dirty.isEmpty():
+            row = self._row_of(self.caret)
+            if row is not None and text_dirty.intersects(QRect(gutter, row * height, text_rect.width(), height)):
+                caret_x = self._caret_x(row)
+                brush = self._theme.caret_color if self._theme is not None else self.palette().text()
+                painter.fillRect(QRectF(x + caret_x - 1, row * height, 2, height), brush)
         painter.restore()
         if measured:
             self.monitor.record('render_ms', (time.perf_counter() - render_started) * 1000)
@@ -694,14 +768,253 @@ class Viewer(QAbstractScrollArea):
 
     def mouseMoveEvent(self, event):
         self._update_cursor(event.position().x())
+        if self._dragging and event.buttons() & Qt.MouseButton.LeftButton:
+            offset = self._offset_at(event.position())
+            if offset is not None and self.caret is not None:
+                self.set_selection(self.anchor, offset, user=True)
         super().mouseMoveEvent(event)
+
+    def _row_key(self, row):
+        # Byte offsets follow a line while it scrolls; encoded pages lack them.
+        return self.line_starts[row] if row < len(self.line_starts) else (self.offset, row)
+
+    def _line_map(self, row):
+        """LineMap of a shown row, or None when its byte positions are unknown."""
+        page = self.page
+        if page is None or not 0 <= row < len(self.lines) or row >= len(page.line_starts):
+            return None
+        text = self.lines[row]
+        key = (page.line_starts[row], text)
+        line = self._line_maps.get(key)
+        if line is None:
+            if page.raw or not text:
+                line = page_line(page, row)
+            else:  # a page made without source bytes (tests): assume UTF-8 text
+                line = LineMap(page.line_starts[row], text.encode("utf-8", "surrogatepass"), "utf-8")
+            self._line_maps[key] = line
+            if len(self._line_maps) > 64:
+                self._line_maps.popitem(last=False)
+        else:
+            self._line_maps.move_to_end(key)
+        return line
+
+    def _row_of(self, offset):
+        return None if self.page is None or offset is None else page_row(self.page, offset, self.size)
+
+    def _cursor_x(self, row, column):
+        """Line x of the cursor before ``lines[row][column]``."""
+        text = self.lines[row]
+        if column <= 0:
+            return 0.0
+        if column >= len(text):
+            return float(self._line_width(text))
+        key = (self._row_key(row), text, column)
+        x = self._cursor_x_cache.get(key)
+        if x is None:
+            if len(text) > 4096:
+                # Drawn with drawText and measured like _line_width; a layout is slower.
+                x = float(text_advance(self._metrics, text[:column], self._tab_option))
+            else:
+                x = cursor_xs(text, (column,), self.font(), self, self._tab_option)[0]
+            self._cursor_x_cache[key] = x
+            if len(self._cursor_x_cache) > 256:
+                self._cursor_x_cache.popitem(last=False)
+        return x
+
+    def _caret_x(self, row):
+        line = self._line_map(row)
+        return 0.0 if line is None else self._cursor_x(row, line.column(self.caret))
+
+    def _selection_span(self, row, start, end):
+        """(left, right) line x of the selection on a shown row, or None.
+
+        A selection that continues past the row's text (its newline, or the
+        rest of a cut long line) also covers one space after it.
+        """
+        text = self.lines[row]
+        starts = self.page.line_starts if self.page is not None else ()
+        if row + 1 < len(starts) and start <= starts[row] and end >= starts[row + 1]:
+            # The whole row and its newline: no byte mapping needed.
+            return 0.0, self._line_width(text) + self._metrics.horizontalAdvance(" ")
+        line = self._line_map(row)
+        if line is None or end <= line.start or start > line.end:
+            return None
+        through = end > line.end
+        left = self._cursor_x(row, line.column(max(start, line.start)))
+        right = self._cursor_x(row, len(text) if through else line.column(end))
+        if through:
+            right += self._metrics.horizontalAdvance(" ")
+        return (left, right) if right > left else None
+
+    def selection_bounds(self):
+        """(start, end) byte offsets of the selection, or None without a caret."""
+        if self.caret is None:
+            return None
+        return min(self.anchor, self.caret), max(self.anchor, self.caret)
+
+    def set_selection(self, anchor, caret, *, user=False):
+        """Select ``[anchor, caret)`` in source byte offsets; the file is never changed."""
+        if user:
+            self.selection_version += 1
+        if (anchor, caret) != (self.anchor, self.caret):
+            self.anchor, self.caret = anchor, caret
+            self.viewport().update()
+
+    def clear_selection(self):
+        self.selection_version += 1
+        if self.caret is not None:
+            self.anchor = self.caret = None
+            self.viewport().update()
+
+    def selected_text(self):
+        """The selection's text when it lies within the shown page, else "".
+
+        Ctrl+C reads the file instead, so a selection beyond the page copies too.
+        """
+        bounds, page = self.selection_bounds(), self.page
+        if bounds is None or page is None or not page.line_starts or not page.raw:
+            return ""
+        base = page.line_starts[0]
+        if bounds[0] < base or bounds[1] > base + len(page.raw):
+            return ""
+        return page.raw[bounds[0] - base:bounds[1] - base].decode(page.encoding, errors="replace")
+
+    def shows(self, offset):
+        """Whether the cursor position ``offset`` is on a fully visible row."""
+        row = self._row_of(offset)
+        rows = max(1, self.viewport().height() // self.line_height())
+        # At the file end the last line is on the partial row; it cannot scroll further.
+        return row is not None and (row < rows or row == rows and self.at_end)
+
+    def reveal_caret(self):
+        """Scroll horizontally so the caret's column is inside the text area."""
+        row = self._row_of(self.caret)
+        if row is None:
+            return
+        x = 0.0 if row >= len(self.lines) else self._caret_x(row)
+        bar = self.horizontalScrollBar()
+        width = self.viewport().width() - self.text_origin()
+        margin = min(max(0, width // 4), self._metrics.horizontalAdvance("0") * 4)
+        if x < bar.value():
+            bar.setValue(max(0, int(x) - margin))
+        elif x > bar.value() + width - 2:
+            bar.setValue(int(x) - width + margin)
+
+    def _offset_at(self, point, *, character=False):
+        """Byte offset of the nearest cursor position under a viewport point.
+
+        With ``character`` it is the start of the character drawn there; right
+        of a line's text the last character counts.
+        """
+        if not self.lines:
+            return None
+        row = max(0, min(len(self.lines) - 1, int(point.y()) // self.line_height()))
+        line = self._line_map(row)
+        if line is None:
+            return None
+        text = self.lines[row]
+        x = point.x() - self.text_origin() + self.horizontalScrollBar().value()
+        if character:
+            column = min(len(text) - 1, char_at_x(text, x, self.font(), self, self._tab_option)) if text else 0
+        else:
+            column = cursor_at_x(text, x, self.font(), self, self._tab_option)
+        return max(self.text_start, line.offset(column))
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if self.caret is not None:
+            self.viewport().update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if self.caret is not None:
+            self.viewport().update()
+
+    def mousePressEvent(self, event):
+        if (event.button() == Qt.MouseButton.LeftButton and
+                event.position().x() >= self.text_origin() - 8):
+            offset = self._offset_at(event.position())
+            if offset is not None:
+                extend = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier) and self.caret is not None
+                self.set_selection(self.anchor if extend else offset, offset, user=True)
+                self._dragging = True
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging = False
+        super().mouseReleaseEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        """Select the word under the pointer, read from the file; it is never changed."""
+        point = event.position()
+        if (event.button() != Qt.MouseButton.LeftButton or not self.lines or
+                point.x() < self.text_origin() - 8):
+            super().mouseDoubleClickEvent(event)
+            return
+        offset = self._offset_at(point, character=True)
+        self._dragging = False
+        if offset is not None:
+            self.on_word(offset)
+        event.accept()
+
+    @staticmethod
+    def _selection_command(event):
+        """(command, extend) for Ctrl(+Shift)+Left/Right/Up/Down, else None."""
+        modifiers = event.modifiers() & ~Qt.KeyboardModifier.KeypadModifier
+        control, shift = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
+        if modifiers != control and modifiers != control | shift:
+            return None
+        command = {Qt.Key.Key_Left: "word_left", Qt.Key.Key_Right: "word_right",
+                   Qt.Key.Key_Up: "paragraph_up", Qt.Key.Key_Down: "paragraph_down"}.get(event.key())
+        return None if command is None else (command, modifiers == control | shift)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key.Key_Escape and self.highlight_pattern:
             self.set_highlight_pattern("")
             event.accept()
             return
+        if event.matches(QKeySequence.StandardKey.SelectAll):
+            self.on_select_all()
+            event.accept()
+            return
+        if event.matches(QKeySequence.StandardKey.Copy):
+            self.on_copy()
+            event.accept()
+            return
+        command = self._selection_command(event)
+        if command is not None:
+            self.on_selection_key(*command)
+            event.accept()
+            return
+        lines = self._key_scroll_lines(event)
+        if lines:
+            self.on_wheel(lines)
+            event.accept()
+            return
         super().keyPressEvent(event)
+
+    def _key_scroll_lines(self, event):
+        """Rows to scroll for Up/Down/PageUp/PageDown, or 0.
+
+        The vertical bar holds a normalized byte position, so its own single
+        and page steps would jump by bytes; these keys follow visible rows
+        like the wheel, one overlapping row per page.
+        """
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier |
+                                Qt.KeyboardModifier.MetaModifier):
+            return 0
+        key = event.key()
+        if key in (Qt.Key.Key_Up, Qt.Key.Key_Down):
+            return -1 if key == Qt.Key.Key_Up else 1
+        if key not in (Qt.Key.Key_PageUp, Qt.Key.Key_PageDown):
+            return 0
+        rows = max(1, self.viewport().height() // self.line_height())
+        if self.truncated:
+            # Rows hidden behind a cut long line were never on screen.
+            rows = min(rows, max(1, len(self.lines)))
+        step = max(1, rows - 1)
+        return -step if key == Qt.Key.Key_PageUp else step
 
     def wheelEvent(self, event):
         if font_settings().handle_wheel(event):
@@ -757,6 +1070,10 @@ class Window(QMainWindow):
         self.viewer.on_resize = self._viewer_resized
         self.viewer.on_wheel = self.scroll_lines
         self.viewer.on_release = self._slider_released
+        self.viewer.on_selection_key = self._queue_read_job
+        self.viewer.on_select_all = lambda: self._queue_read_job("select_all")
+        self.viewer.on_copy = lambda: self._queue_read_job("copy")
+        self.viewer.on_word = lambda offset: self._queue_read_job("word", offset)
         self.viewer.painted.connect(self._painted)
         self.performance_overlay = PerformanceOverlay(self.performance, self)
         self.performance_overlay.timer.timeout.connect(self._place_overlay)
@@ -780,7 +1097,15 @@ class Window(QMainWindow):
         self.bridge.syntax_ready.connect(self._syntax_ready)
         self.bridge.markdown_ready.connect(self._markdown_ready)
         self.bridge.edit_syntax_ready.connect(self._edit_syntax_ready)
+        self.bridge.read_selection_done.connect(self._read_selection_done)
         self.pool = TrackedExecutor(max_workers=3, thread_name_prefix="gavi")
+        # Read-only selection keys run one at a time, in order, each taking the
+        # selection left by the previous one; see _start_read_job.
+        self._read_jobs = deque()
+        self._read_job_token = 0
+        self._read_job_running = False
+        self._read_job_cancel = threading.Event()
+        self._caret_reveal_request = None
         self.generation = 0
         self.request = 0
         self.stop = threading.Event()
@@ -789,7 +1114,10 @@ class Window(QMainWindow):
         self._search_text = ""
         self._search_case_sensitive = True
         self._search_start = 0
+        self._search_can_wrap = False
+        self._search_backward = False
         self._search_next = None
+        self._search_prev = None
         self._search_status = None
         self._read_line_cancel = threading.Event()
         self._read_line_request = 0
@@ -997,6 +1325,7 @@ class Window(QMainWindow):
         if self.isVisible():
             self.viewer.setFocus()
         self._resize_pending = False
+        self._reset_read_jobs()
         self._search_cancel.set()
         self._search_request += 1
         self._read_line_cancel.set()
@@ -1196,7 +1525,7 @@ class Window(QMainWindow):
             if page.start_offset == 0:
                 self._viewport_position = (1, 1)
             elif self._viewport_key != (page.stable_start_revision, viewport_key[1]):
-                self._viewport_position = None
+                self._viewport_position = self._shifted_viewport_position(page.top_shift)
             self._viewport_key = viewport_key
             self.edit_canvas.set_top_line(None if self._viewport_position is None else self._viewport_position[0])
             changed = True
@@ -1204,10 +1533,26 @@ class Window(QMainWindow):
             self._position_timer.start()
         self._render_edit_status()
 
+    def _shifted_viewport_position(self, shift):
+        """First row position from the previous one and how the row moved, or None."""
+        if (shift is None or self._viewport_position is None or
+                self._viewport_key != (shift.revision, shift.offset)):
+            return None
+        line, column = self._viewport_position
+        if shift.column is None or (shift.relative and column is None):
+            column = None
+        else:
+            column = column + shift.column if shift.relative else shift.column
+        return line + shift.lines, column
+
     def _request_position(self):
         if (self.edit_controller is not None and self._position_key is not None and
                 self._viewport_key is not None and self._position_key[0] == self._viewport_key[0]):
-            self.edit_controller.locate(*self._position_key, self._viewport_key[1], self._viewport_position)
+            known = self._viewport_position
+            if known is not None and known[1] is None:
+                # Only the line is known: the worker locates the row for its column.
+                known = None
+            self.edit_controller.locate(*self._position_key, self._viewport_key[1], known)
 
     def _edit_position_ready(self, revision, caret, line, column):
         if self._position_key != (revision, caret):
@@ -1217,6 +1562,8 @@ class Window(QMainWindow):
 
     def _edit_viewport_line_ready(self, revision, offset, line, column):
         if self._viewport_key == (revision, offset) and self.edit_canvas is not None:
+            if line is None and self._viewport_position is not None:
+                return  # keep the line number measured from the previous row
             self._viewport_position = None if line is None else (line, column)
             self.edit_canvas.set_top_line(line)
 
@@ -1414,7 +1761,7 @@ class Window(QMainWindow):
         elif warning:
             QMessageBox.warning(self, tr("임시 파일 정리"), warning)
 
-    def search(self, text, repeat=False, *, case_sensitive=True, from_start=False):
+    def search(self, text, repeat=False, *, case_sensitive=True, from_start=False, backward=False, from_end=False):
         if self.edit_saving:
             return
         if self.csv_view is not None:
@@ -1425,13 +1772,16 @@ class Window(QMainWindow):
         self._search_request += 1
         if (text, case_sensitive) != (self._search_text, self._search_case_sensitive):
             self._search_next = None
+            self._search_prev = None
         self._search_text, self._search_case_sensitive = text, case_sensitive
+        self._search_backward = backward
         self._search_status = None
         self.viewer.set_highlight_pattern("")
         if self.edit_canvas is not None:
             self.edit_canvas.set_highlight_pattern("")
         if self.edit_controller is not None:
-            if self.edit_controller.search(text, from_start=from_start, case_sensitive=case_sensitive):
+            if self.edit_controller.search(text, from_start=from_start, case_sensitive=case_sensitive,
+                                           backward=backward, from_end=from_end):
                 self.edit_pending += 1
                 if self._newline_value is None or not self._newline_value[1]:
                     self._position_timer.start()
@@ -1443,17 +1793,33 @@ class Window(QMainWindow):
             return
         reader, cancel = self.reader, self._search_cancel
         request, generation = self._search_request, self.generation
-        start = 0 if from_start else self.viewer.offset
-        if not from_start and repeat and self._search_next is not None:
-            start = self._search_next
-        self._search_start = start
+        if backward:
+            if from_end:
+                end = reader.size
+            elif repeat and self._search_prev is not None:
+                end = self._search_prev
+            elif self.viewer.caret is not None:
+                end = self.viewer.selection_bounds()[0]
+            else:
+                end = self.viewer.offset
+            self._search_start = end
+            self._search_can_wrap = not from_end and end < reader.size
+        else:
+            start = 0 if from_start else self.viewer.offset
+            if not from_start and repeat and self._search_next is not None:
+                start = self._search_next
+            self._search_start = start
+            self._search_can_wrap = not from_start and start > 0
         self.statusBar().showMessage(tr("검색 중…"))
 
         def run():
             try:
-                from .search import find_utf8
+                from .search import find_previous_utf8, find_utf8
 
-                found = find_utf8(reader, text, start, cancel.is_set, case_sensitive=case_sensitive)
+                if backward:
+                    found = find_previous_utf8(reader, text, end, cancel.is_set, case_sensitive=case_sensitive)
+                else:
+                    found = find_utf8(reader, text, start, cancel.is_set, case_sensitive=case_sensitive)
             except InterruptedError:
                 return
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
@@ -1470,30 +1836,53 @@ class Window(QMainWindow):
             QMessageBox.warning(self, tr("찾기 오류"), error)
             self.search_status_changed.emit(error)
         elif found is None:
-            if self._search_start and self._confirm_search_wrap(self._search_cancel):
+            if self._search_can_wrap and self._confirm_search_wrap(self._search_cancel, backward=self._search_backward):
                 return
             message = tr("검색 결과가 없습니다.")
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
         else:
-            self._search_next = found[1]
+            self._search_prev, self._search_next = found
             self.seek(found[0])
             message = tr("검색 결과: 바이트 {offset}", offset=f"{found[0]:,}")
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
 
-    def _confirm_search_wrap(self, cancellation):
+    def _search_prompt_owner(self):
+        """Return the window a search prompt should belong to.
+
+        Closing a modal box hands activation back to its owner. A search run
+        from an active child window of this document's window, such as the
+        find dialog, must get the keyboard back there: a prompt owned by the
+        document would return focus to the editor.
+        """
+        active = QApplication.activeWindow()
+        parent = active.parentWidget() if active is not None else None
+        window = self.window()
+        if active is not window and parent is not None and parent.window() is window and active.isVisible():
+            return active
+        return self
+
+    def _confirm_search_wrap(self, cancellation, *, backward=False):
         if cancellation.is_set() or self._closed:
             return True
-        choice = QMessageBox.question(
-            self, tr("찾기"), tr("문서 끝에 도달했습니다. 처음부터 다시 찾으시겠습니까?"),
-            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel,
-        )
-        if cancellation.is_set() or self._closed:
+        from .search import ask_search_from_start
+
+        owner = self._search_prompt_owner()
+        # Not every platform activates the owner again when the prompt closes.
+        restore = owner.window() if QApplication.activeWindow() is owner.window() else None
+        accepted = ask_search_from_start(owner, backward=backward)
+        if self._closed:
             return True
-        if choice == QMessageBox.StandardButton.Ok:
-            self.search(self._search_text, case_sensitive=self._search_case_sensitive, from_start=True)
+        if restore is not None and restore.isVisible():
+            restore.activateWindow()
+        if cancellation.is_set():
+            return True
+        if accepted:
+            if backward:
+                self.search(self._search_text, case_sensitive=self._search_case_sensitive, backward=True, from_end=True)
+            else:
+                self.search(self._search_text, case_sensitive=self._search_case_sensitive, from_start=True)
             return True
         return False
 
@@ -1504,7 +1893,7 @@ class Window(QMainWindow):
             QMessageBox.warning(self, tr("찾기 오류"), error)
             self.search_status_changed.emit(error)
         elif found is None:
-            if can_wrap and self._confirm_search_wrap(cancellation):
+            if can_wrap and self._confirm_search_wrap(cancellation, backward=self._search_backward):
                 return
             message = tr("검색 결과가 없습니다.")
             self.statusBar().showMessage(message)
@@ -1523,6 +1912,7 @@ class Window(QMainWindow):
         self._search_request += 1
         self._search_text, self._search_case_sensitive = text, case_sensitive
         self._search_next = None
+        self._search_prev = None
         if self.edit_controller is not None:
             if self.edit_controller.select_all_matches(text, case_sensitive=case_sensitive):
                 self.edit_pending += 1
@@ -1561,13 +1951,14 @@ class Window(QMainWindow):
         elif count == 0:
             self.viewer.set_highlight_pattern("")
             self._search_next = None
+            self._search_prev = None
             message = tr("검색 결과가 없습니다.")
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
         else:
             self.viewer.set_highlight_pattern(text, case_sensitive=self._search_case_sensitive)
             if first is not None:
-                self._search_next = first[1]
+                self._search_prev, self._search_next = first
                 self.seek(first[0])
             message = tr("모두 선택: {count}개 일치", count=f"{count:,}")
             self.statusBar().showMessage(message)
@@ -1617,6 +2008,7 @@ class Window(QMainWindow):
             return False
         self._search_text, self._search_case_sensitive = find_text, case_sensitive
         self._search_next = None
+        self._search_prev = None
         self._search_status = None
         if self.edit_canvas is not None:
             self.edit_canvas.set_highlight_pattern("")
@@ -1633,6 +2025,7 @@ class Window(QMainWindow):
             return False
         self._search_text, self._search_case_sensitive = find_text, case_sensitive
         self._search_next = None
+        self._search_prev = None
         self._search_status = None
         if self.edit_canvas is not None:
             self.edit_canvas.set_highlight_pattern("")
@@ -1777,6 +2170,7 @@ class Window(QMainWindow):
             self.csv_view = self.csv_model = None
             self.edit_canvas.show()
             self.edit_canvas.setFocus()
+            self._render_edit_status()
             self.view_mode_changed.emit()
         return True
 
@@ -1886,6 +2280,7 @@ class Window(QMainWindow):
 
     def open_file(self, path, encoding=None):
         self._resize_pending = False
+        self._reset_read_jobs()
         self._search_cancel.set()
         self._view_newline_stop.set()
         self._view_newline_stop = threading.Event()
@@ -1898,6 +2293,7 @@ class Window(QMainWindow):
         self._read_line_request += 1
         self._read_line_pending = False
         self._search_next = None
+        self._search_prev = None
         self._search_status = None
         self.viewer.set_highlight_pattern("")
         self._cancel_index()
@@ -1961,6 +2357,9 @@ class Window(QMainWindow):
                 reader.source_fingerprint = fingerprint
                 reader.view_start = (2 if selected in ("utf-16-le", "utf-16-be") and
                                      guess.encoding == selected and guess.bom else 0)
+                # First text byte: selections and copies leave a BOM out.
+                reader.text_start = ({"utf-8": 3, "utf-16-le": 2, "utf-16-be": 2}.get(selected, 0)
+                                     if guess.encoding == selected and guess.bom else 0)
                 reader.encoding_label = f"{selected.upper()} ({certainty})"
                 self.bridge.opened.emit(generation, str(path), reader)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
@@ -1972,7 +2371,7 @@ class Window(QMainWindow):
             return
         self.path, self.reader, self.size = path, reader, reader.size
         self._encoding_label = reader.encoding_label
-        self.viewer.set_file_size(reader.size, getattr(reader, "view_start", 0))
+        self.viewer.set_file_size(reader.size, getattr(reader, "view_start", 0), getattr(reader, "text_start", 0))
         self.setWindowTitle(f"{path} — gaviEditor")
         self.file_opened.emit()
         self.seek(0)
@@ -2490,7 +2889,8 @@ class Window(QMainWindow):
             self._error(generation, message)
 
     def scroll_lines(self, lines):
-        if self.path is None:
+        # While editing, the hidden read view must not read or move.
+        if self.path is None or self.edit_controller is not None:
             return
         if (self.viewer._full_line_count is not None and self.viewer.verticalScrollBar().maximum() == 0 and
                 self.viewer.offset == self.viewer._first_offset):
@@ -2507,30 +2907,34 @@ class Window(QMainWindow):
         self.request += 1
         request, generation, reader = self.request, self.generation, self.reader
         self.wheel_request = request
-        offset = self.viewer.offset
+        offset, top_line = self.viewer.offset, self.viewer.top_line
         count = max(1, self.viewer.viewport().height() // self.viewer.line_height() + 1)
 
         def read():
+            cancelled = lambda: generation != self.generation or request != self.request
             try:
-                target = _move_lines(reader, offset, lines,
-                                    lambda: generation != self.generation or request != self.request)
+                target = _move_lines(reader, offset, lines, cancelled)
                 page = _read_viewport(reader, target, count)
-                self.bridge.page.emit(generation, request, page, None)
+                line = _shifted_line(reader, offset, top_line, page.offset, cancelled)
+                self.bridge.page.emit(generation, request, page, line)
             except ScrollCancelled:
                 return
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
                 self.bridge.page_error.emit(generation, request, tr("읽기 오류: {error}", error=error_text(exc)))
         self.pending_read = self.pool.submit(read)
 
-    def _page(self, generation, request, page, _):
+    def _page(self, generation, request, page, top_line):
         if generation != self.generation or request != self.request:
             return
         if not self.first_page and self._first_page_hidden is None:
             self._first_page_hidden = not self.viewer.isVisible()
         self._boundary_label.setVisible(bool(getattr(page, "boundary_uncertain", False)))
         changed = page.offset != self.viewer.offset or self.viewer.top_line is None
-        self.viewer.show_page(page)
-        if changed:
+        self.viewer.show_page(page, top_line)
+        if self._caret_reveal_request == request:
+            self._caret_reveal_request = None
+            self.viewer.reveal_caret()
+        if changed and self.viewer.top_line is None:
             self._schedule_read_line()
         if self.wheel_request == request:
             self.wheel_request = None
@@ -2542,6 +2946,140 @@ class Window(QMainWindow):
             index = getattr(self.reader, "boundary_index", None)
             if index is not None and index.nearest(page.offset) >= max(0, page.offset - MAX_READ // 2):
                 self.seek(page.offset)
+
+    # --- Read-only selection -------------------------------------------------
+
+    def _reset_read_jobs(self):
+        """Drop queued read selection keys and cancel the running one."""
+        self._read_jobs.clear()
+        self._read_job_token += 1
+        self._read_job_running = False
+        self._read_job_cancel.set()
+        self._caret_reveal_request = None
+
+    def _queue_read_job(self, command, value=None):
+        """Queue a read view selection key: a COMMANDS step, "word", "select_all" or "copy"."""
+        if self._closed or self.reader is None or self.edit_controller is not None:
+            return
+        if len(self._read_jobs) >= 256:
+            return  # a held key: each step is bounded, the backlog is too
+        self._read_jobs.append((command, value))
+        self._pump_read_jobs()
+
+    def _pump_read_jobs(self):
+        while self._read_jobs and not self._read_job_running:
+            self._start_read_job(*self._read_jobs.popleft())
+
+    def _start_read_job(self, command, value):
+        """Start one queued key with the selection left by the keys before it.
+
+        Select all stores two offsets without a read and keeps the view. Other
+        keys read bounded windows on a worker and fail, keeping the selection
+        and the clipboard, when the file changed; nothing creates an edit model.
+        """
+        viewer, reader = self.viewer, self.reader
+        if self._closed or reader is None or self.edit_controller is not None:
+            self._read_jobs.clear()
+            return
+        floor, encoding = viewer.text_start, reader.view_encoding
+        if command == "select_all":
+            viewer.set_selection(floor, reader.size, user=True)
+            return
+        if command == "copy":
+            bounds = viewer.selection_bounds()
+            if bounds is None or bounds[0] == bounds[1]:
+                return  # nothing selected: keep the clipboard
+            start, end = bounds
+            if end - start > MAX_CLIPBOARD_BYTES:
+                self._read_copy_failed(tr("클립보드 복사는 64 MiB까지 지원합니다."))
+                return
+            if end - start > MAX_READ:
+                self.statusBar().showMessage(tr("클립보드로 복사 중…"))
+
+            def work(cancelled):
+                return copy_text(reader, encoding, start, end, cancelled)
+        else:
+            anchor, caret = viewer.anchor, viewer.caret
+            if caret is None:
+                # No click or selection yet: start at the top of the screen.
+                anchor = caret = max(floor, min(viewer.offset, reader.size))
+            if command == "word":
+                def work(cancelled):
+                    return select_word(reader, encoding, floor, value, cancelled)
+            else:
+                def work(cancelled):
+                    return step(reader, encoding, floor, anchor, caret, command, value, cancelled)
+        page = viewer.page
+        rows = max(1, viewer.viewport().height() // viewer.line_height())
+        token, generation = self._read_job_token, self.generation
+        version, request = viewer.selection_version, self.request
+        self._read_job_cancel = cancel = threading.Event()
+        self._read_job_running = True
+
+        def cancelled():
+            return cancel.is_set() or generation != self.generation
+
+        def run():
+            try:
+                result = work(cancelled)
+                if command in COMMANDS:
+                    shown = reveal_page(page, result[1], rows, reader.size,
+                                        lambda offset, count: _read_viewport(reader, offset, count),
+                                        lambda offset, lines: _move_lines(reader, offset, lines, cancelled))
+                    result = (*result, shown)
+            except (InterruptedError, ScrollCancelled):
+                self.bridge.read_selection_done.emit(token, command, None, None)
+                return
+            except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
+                self.bridge.read_selection_done.emit(token, command, None, error_text(exc))
+                return
+            self.bridge.read_selection_done.emit(token, command, (version, request, result), None)
+
+        self.pool.submit(run)
+
+    def _read_selection_done(self, token, command, outcome, error):
+        if token != self._read_job_token:
+            return
+        self._read_job_running = False
+        if error is not None:
+            self._read_jobs.clear()
+            if command == "copy":
+                self._read_copy_failed(error)
+            else:
+                self.statusBar().showMessage(error)
+                QMessageBox.warning(self, tr("선택 오류"), error)
+        elif outcome is not None:
+            version, request, result = outcome
+            if command == "copy":
+                QApplication.clipboard().setText(result)
+                if self.statusBar().currentMessage() == tr("클립보드로 복사 중…"):
+                    self.statusBar().showMessage(tr("클립보드에 복사했습니다."))
+            elif self.viewer.selection_version == version:
+                # A click since the key started wins over its result.
+                self._apply_read_selection(command, request, *result)
+        self._pump_read_jobs()
+
+    def _apply_read_selection(self, command, request, anchor, caret, shown=None):
+        viewer = self.viewer
+        viewer.set_selection(anchor, caret)
+        if command == "word":
+            return
+        if shown is not None and request == self.request:
+            # The step read the page that shows the caret; nothing scrolled since.
+            self.request += 1
+            self.pending_lines = 0
+            self.wheel_request = None
+            self._pending_seek = None
+            self._page(self.generation, self.request, shown, None)
+        elif not viewer.shows(caret):
+            self.seek(caret)
+            self._caret_reveal_request = self.request
+            return
+        viewer.reveal_caret()
+
+    def _read_copy_failed(self, message):
+        self.statusBar().showMessage(message)
+        QMessageBox.warning(self, tr("복사 오류"), message)
 
     def _schedule_read_line(self):
         if self.reader is None or self.edit_controller is not None:
@@ -2690,6 +3228,7 @@ class Window(QMainWindow):
             font_settings().theme_changed.disconnect(self.apply_theme)
         self._resize_pending = False
         self._position_timer.stop()
+        self._reset_read_jobs()
         self._search_cancel.set()
         self._read_line_cancel.set()
         self._view_newline_stop.set()
@@ -3013,6 +3552,7 @@ class EditorWindow(QMainWindow):
         find_action = self._action(search_menu, tr("찾기…"), "Ctrl+F", self.find_current)
         find_action.setIconText(tr("찾기"))
         self._action(search_menu, tr("다음 찾기"), "F3", self.find_next)
+        self._action(search_menu, tr("이전 찾기"), "Shift+F3", self.find_previous)
         self._action(search_menu, tr("바꾸기…"), "Ctrl+H", self.replace_current_dialog)
         move_menu = self.menuBar().addMenu(tr("이동"))
         self._action(move_menu, tr("파일 처음"), "Ctrl+Home", lambda: self._seek_current(0))
@@ -3682,10 +4222,10 @@ class EditorWindow(QMainWindow):
             return
         self.show_find_dialog(focus_replace=False)
 
-    def find_with_text(self, text, *, case_sensitive=True):
+    def find_with_text(self, text, *, case_sensitive=True, backward=False):
         session = self.current_session()
         if session is not None and text:
-            session.search(text, repeat=True, case_sensitive=case_sensitive)
+            session.search(text, repeat=True, case_sensitive=case_sensitive, backward=backward)
 
     def select_all_matches_current(self, text, *, case_sensitive=True):
         session = self.current_session()
@@ -3726,6 +4266,16 @@ class EditorWindow(QMainWindow):
             return
         if session._search_text:
             session.search(session._search_text, repeat=True, case_sensitive=session._search_case_sensitive)
+        else:
+            self.find_current()
+
+    def find_previous(self):
+        session = self.current_session()
+        if session is None:
+            return
+        if session._search_text:
+            session.search(session._search_text, repeat=True, case_sensitive=session._search_case_sensitive,
+                           backward=True)
         else:
             self.find_current()
 

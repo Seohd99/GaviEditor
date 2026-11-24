@@ -1,8 +1,10 @@
 """Editable viewport; document I/O is performed by its controller."""
 
+import math
 import time
 from bisect import bisect_left
 from collections import OrderedDict
+from typing import NamedTuple
 
 from PySide6.QtCore import QEvent, QPointF, QRect, Qt, QTimer, Signal
 from PySide6.QtGui import (
@@ -14,6 +16,7 @@ from PySide6.QtGui import (
     QTextCharFormat,
     QTextFormat,
     QTextLayout,
+    QTextLine,
 )
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication
 
@@ -27,12 +30,50 @@ from .text_geometry import (
     text_advance,
 )
 from .wheel import HorizontalWheel
+from .words import char_at_x
+
+CARET_WIDTH = 2
+# Measured, never shown: a full-width Hangul syllable sizes the right margin.
+_WIDE_SAMPLE = "가"
+_UNSET = object()
+
+
+def _utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _char_index(text, units):
+    """Index of the first character starting at or after ``units`` UTF-16 units."""
+    count = 0
+    for index, character in enumerate(text):
+        if count >= units:
+            return index
+        count += 2 if ord(character) > 0xFFFF else 1
+    return len(text)
+
+
+class _Composition(NamedTuple):
+    """A preedit drawn into its row; x values exclude the origin and scroll."""
+
+    row: int
+    layout: QTextLayout
+    first: int
+    last: int
+    prefix_units: int
+    preedit_units: int
+    cursor_x: float
+    left: float
+    right: float
+    visible: bool
+    color: object
 
 
 class EditCanvas(QAbstractScrollArea):
     command = Signal(str, object)
-    selection_requested = Signal(int, int, int)
-    seek_requested = Signal(int)
+    # (anchor or None to keep the current anchor, caret, page revision).
+    # Python objects keep 64-bit offsets intact; Signal(int) truncates them.
+    selection_requested = Signal(object, object, object)
+    seek_requested = Signal(object)
     painted = Signal()
     rows_changed = Signal(int)
     highlight_cleared = Signal()
@@ -52,9 +93,12 @@ class EditCanvas(QAbstractScrollArea):
         self.page = None
         self.anchor = self.caret = 0
         self._drag_anchor = None
+        self._pressed_preedit = None
         self._preedit = ""
         self._preedit_formats = []
         self._preedit_cursor = (0, True, None)
+        self._composition_cache = _UNSET
+        self._caret_cache = _UNSET
         self._caret_visible = True
         self._caret_timer = QTimer(self)
         self._caret_timer.timeout.connect(self._blink_caret)
@@ -89,14 +133,17 @@ class EditCanvas(QAbstractScrollArea):
         previous_selection = (self.anchor, self.caret)
         if previous_revision != page.revision:
             self._full_display_rows = None
+            self._pressed_preedit = None
         self.page = page
         self.document_size = size
         if page.start_offset == 0:
             self._full_display_rows = (len(page.lines) + int(page.trailing_empty_unshown)
                                        if page.at_end else None)
         self.anchor, self.caret = selection.anchor, selection.caret
+        self._composition_cache = _UNSET
+        self._caret_cache = _UNSET
         self._update_horizontal_range()
-        if previous_selection != (self.anchor, self.caret):
+        if previous_selection != (self.anchor, self.caret) and page.follow_caret:
             self._ensure_caret_visible()
         self._sync_vertical_range()
         bar = self.verticalScrollBar()
@@ -162,6 +209,48 @@ class EditCanvas(QAbstractScrollArea):
         # Bar values are document offsets, not pixel positions.
         if dx:
             self.viewport().update()
+            if self.hasFocus():
+                # Keep an open IME candidate window next to the moved caret.
+                QApplication.inputMethod().update(Qt.InputMethodQuery.ImCursorRectangle)
+
+    def _right_margin(self):
+        """Room right of the caret: one wide (Hangul) character, at least 8 px."""
+        metrics = self.fontMetrics()
+        return max(8, metrics.horizontalAdvance(_WIDE_SAMPLE), metrics.horizontalAdvance("W"))
+
+    def _caret_line_x(self):
+        """(row, x) of the caret in line coordinates, ignoring any preedit.
+
+        Measured once per page, font and tab width instead of on every paint.
+        """
+        if self._caret_cache is not _UNSET:
+            return self._caret_cache
+        self._caret_cache = None
+        if self.page is not None:
+            for row, line in enumerate(self.page.lines):
+                if self._at_continuation_boundary(row, self.caret):
+                    continue
+                if line.offsets[0] <= self.caret <= line.offsets[-1]:
+                    col = bisect_left(line.offsets, self.caret)
+                    self._caret_cache = (row, text_advance(self.fontMetrics(), line.text[:col], self._tab_option))
+                    break
+        return self._caret_cache
+
+    def _focus_span(self):
+        """(cursor, left, right) x of the caret and its preedit, or None.
+
+        Line coordinates: add text_origin() and subtract the scroll value.
+        """
+        composition = self._composition_geometry()
+        if composition is not None:
+            cursor = composition.cursor_x
+            left = min(composition.left, composition.right, cursor)
+            right = max(composition.left, composition.right, cursor + CARET_WIDTH)
+            return cursor, math.floor(left), math.ceil(right)
+        caret = self._caret_line_x()
+        if caret is None:
+            return None
+        return caret[1], caret[1], caret[1] + CARET_WIDTH
 
     def _update_horizontal_range(self):
         if self.page is None:
@@ -182,18 +271,36 @@ class EditCanvas(QAbstractScrollArea):
             widths.append(width)
         bar = self.horizontalScrollBar()
         available = max(1, self.viewport().width() - self.text_origin())
+        # Give each row the same end margin even when Ctrl+A moves the caret
+        # off the page. Shrinking the range would also move the viewport.
+        margin = self._right_margin()
+        content = max(widths, default=0) + CARET_WIDTH + margin
+        span = self._focus_span()
+        if span is not None:
+            # An uncommitted preedit widens its row, and the caret at the end
+            # of the widest row still needs room to show the next character.
+            content = max(content, span[2] + margin)
         bar.setPageStep(available)
-        bar.setRange(0, max(0, max(widths, default=0) - available + 8))
+        bar.setRange(0, max(0, content - available))
 
     def _ensure_caret_visible(self):
-        rect = self._caret_rect()
-        if rect is None:
+        span = self._focus_span()
+        if span is None:
             return
+        cursor, left, right = span
         bar = self.horizontalScrollBar()
-        if rect.x() < self.text_origin():
-            bar.setValue(bar.value() + rect.x() - self.text_origin())
-        elif rect.right() >= self.viewport().width():
-            bar.setValue(bar.value() + rect.right() - self.viewport().width() + 8)
+        available = max(1, self.viewport().width() - self.text_origin())
+        margin = self._right_margin()
+        value = bar.value()
+        if right + margin > value + available:
+            value = right + margin - available
+        value = min(value, left)
+        # A preedit wider than the view still keeps its cursor visible.
+        if cursor < value:
+            value = math.floor(cursor)
+        elif cursor + CARET_WIDTH > value + available:
+            value = min(math.floor(cursor), math.ceil(cursor + CARET_WIDTH + margin - available))
+        bar.setValue(max(0, value))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -233,17 +340,12 @@ class EditCanvas(QAbstractScrollArea):
             composition = self._composition_layout()
             if composition is not None:
                 return composition[2]
-        if self.page is not None:
-            for row, line in enumerate(self.page.lines):
-                if self._at_continuation_boundary(row, self.caret):
-                    continue
-                if line.offsets[0] <= self.caret <= line.offsets[-1]:
-                    col = bisect_left(line.offsets, self.caret)
-                    x = (self.text_origin() + text_advance(self.fontMetrics(), line.text[:col], self._tab_option)
-                         - self.horizontalScrollBar().value())
-                    height = self.line_height()
-                    return QRect(x, row * height, 2, height)
-        return None
+        caret = self._caret_line_x()
+        if caret is None:
+            return None
+        height = self.line_height()
+        x = self.text_origin() + caret[1] - self.horizontalScrollBar().value()
+        return QRect(x, caret[0] * height, CARET_WIDTH, height)
 
     def _at_continuation_boundary(self, row, offset):
         lines = self.page.lines
@@ -251,8 +353,25 @@ class EditCanvas(QAbstractScrollArea):
                 lines[row].offsets[-1] == offset == lines[row + 1].offsets[0])
 
     def _composition_layout(self):
+        composition = self._composition_geometry()
+        if composition is None:
+            return None
+        height = self.line_height()
+        x = self.text_origin() + round(composition.cursor_x) - self.horizontalScrollBar().value()
+        rect = QRect(x, composition.row * height, CARET_WIDTH, height)
+        return composition.row, composition.layout, rect, composition.visible, composition.color
+
+    def _composition_geometry(self):
+        """Lay out the preedit inside the caret row once per page or IME event.
+
+        Painting, the caret, IME queries, scrolling and hit testing all share
+        this layout, so a long row is not shaped again for each of them.
+        """
         if not self._preedit or self.page is None:
             return None
+        if self._composition_cache is not _UNSET:
+            return self._composition_cache
+        self._composition_cache = None
         start, end = sorted((self.anchor, self.caret))
         for row, line in enumerate(self.page.lines):
             if self._at_continuation_boundary(row, start):
@@ -265,7 +384,8 @@ class EditCanvas(QAbstractScrollArea):
             combined = prefix + self._preedit + line.text[last:]
             layout = QTextLayout(combined, self.font())
             layout.setTextOption(self._tab_option)
-            offset = len(prefix.encode("utf-16-le")) // 2
+            offset = _utf16_length(prefix)
+            size = _utf16_length(self._preedit)
             formats = []
             for start_units, length, char_format in self._preedit_formats:
                 item = QTextLayout.FormatRange()
@@ -282,10 +402,10 @@ class EditCanvas(QAbstractScrollArea):
             text_line.setLineWidth(1_000_000_000)
             layout.endLayout()
             cursor_units, visible, color = self._preedit_cursor
-            x = text_line.cursorToX(offset + cursor_units)[0]
-            height = self.line_height()
-            rect = QRect(self.text_origin() + round(x) - self.horizontalScrollBar().value(), row * height, 2, height)
-            return row, layout, rect, visible, color
+            self._composition_cache = _Composition(
+                row, layout, first, last, offset, size, text_line.cursorToX(offset + cursor_units)[0],
+                text_line.cursorToX(offset)[0], text_line.cursorToX(offset + size)[0], visible, color)
+            return self._composition_cache
         return None
 
     def set_line_numbers(self, show):
@@ -309,6 +429,8 @@ class EditCanvas(QAbstractScrollArea):
         self._color_layouts.clear()
         self._line_widths.clear()
         self._marks.clear()
+        self._composition_cache = _UNSET
+        self._caret_cache = _UNSET
         self._update_horizontal_range()
         self.viewport().update()
         if self.hasFocus():
@@ -395,7 +517,9 @@ class EditCanvas(QAbstractScrollArea):
 
     def inputMethodQuery(self, query):
         if query == Qt.InputMethodQuery.ImCursorRectangle:
-            return self._caret_rect() or QRect(self.text_origin(), 0, 2, self.line_height())
+            # Painting uses viewport coordinates; Qt expects this widget's.
+            rect = self._caret_rect() or QRect(self.text_origin(), 0, CARET_WIDTH, self.line_height())
+            return rect.translated(self.viewport().pos())
         if query == Qt.InputMethodQuery.ImEnabled:
             return True
         if query in (Qt.InputMethodQuery.ImSurroundingText, Qt.InputMethodQuery.ImCursorPosition,
@@ -441,14 +565,25 @@ class EditCanvas(QAbstractScrollArea):
                     self._preedit_formats.append((start, length, value))
                 elif isinstance(value, QTextFormat) and value.isCharFormat():
                     self._preedit_formats.append((start, length, value.toCharFormat()))
+        self._composition_cache = _UNSET
+        committed = False
         if event.replacementStart() or event.replacementLength():
             if self.page is None:
                 event.ignore()
                 return
+            committed = True
             self.command.emit("ime_replace", (event.commitString(), event.replacementStart(),
                                               event.replacementLength(), self.page.revision, self.anchor, self.caret))
         elif event.commitString():
+            committed = True
             self.command.emit("insert", event.commitString())
+        # Keep the horizontal range until the queued commit publishes its page;
+        # shrinking against the stale page clamps the scrollbar before a click
+        # or double-click can hit-test the committed text.
+        if self._preedit or not committed:
+            self._update_horizontal_range()
+        if self._preedit:
+            self._ensure_caret_visible()
         self._reset_caret_blink()
         self.viewport().update()
         if self.hasFocus():
@@ -588,6 +723,8 @@ class EditCanvas(QAbstractScrollArea):
             self._color_layouts.clear()
             self._number_layouts.clear()
             self._line_widths.clear()
+            self._composition_cache = _UNSET
+            self._caret_cache = _UNSET
             self._update_horizontal_range()
 
     def _offset_at(self, point):
@@ -596,6 +733,10 @@ class EditCanvas(QAbstractScrollArea):
         row = max(0, min(len(self.page.lines) - 1, point.y() // self.line_height()))
         line = self.page.lines[row]
         x = max(0, point.x() - self.text_origin() + self.horizontalScrollBar().value())
+        composition = self._composition_geometry()
+        if composition is not None and composition.row == row:
+            units = composition.layout.lineAt(0).xToCursor(x)
+            return line.offsets[self._composition_column(composition, line, units)]
         metrics = self.fontMetrics()
         low, high = 0, len(line.offsets) - 1
         while low < high:
@@ -611,6 +752,67 @@ class EditCanvas(QAbstractScrollArea):
                 position -= 1
         return line.offsets[min(position, len(line.offsets) - 1)]
 
+    @staticmethod
+    def _composition_column(composition, line, units):
+        """Map a UTF-16 cursor in the composed row back to the source text."""
+        end_units = composition.prefix_units + composition.preedit_units
+        if units < composition.prefix_units:
+            index = min(_char_index(line.text, units), composition.first)
+        elif units == composition.prefix_units:
+            index = composition.first
+        elif units <= end_units:
+            index = composition.last
+        else:
+            index = composition.last + _char_index(line.text[composition.last:], units - end_units)
+        return min(index, len(line.offsets) - 1)
+
+    def _word_target(self, point):
+        row = max(0, min(len(self.page.lines) - 1, point.y() // self.line_height()))
+        line = self.page.lines[row]
+        scroll_offset = self.horizontalScrollBar().value() - self.text_origin()
+        composition = self._composition_geometry()
+        preedit = self._preedit
+        if composition is None and self._pressed_preedit is not None:
+            page_start, previous, preview, pressed_offset = self._pressed_preedit
+            if self.page.start_offset == page_start:
+                composition, preedit, scroll_offset = previous, preview, pressed_offset
+        x = point.x() + scroll_offset
+        if composition is not None and composition.row == row:
+            units = composition.layout.lineAt(0).xToCursor(x, QTextLine.CursorPosition.CursorOnCharacter)
+            relative = units - composition.prefix_units
+            if 0 <= relative < composition.preedit_units:
+                # These characters have no document offsets until the IME
+                # commits. Identify the clicked character from the commit end.
+                suffix = preedit[_char_index(preedit, relative):]
+                return line.offsets[composition.last], self.page.revision, suffix
+            column = self._composition_column(composition, line, units)
+        else:
+            column = char_at_x(line.text, x, self.font(), self, self._tab_option)
+        if line.text:
+            return line.offsets[min(len(line.text) - 1, column)], self.page.revision
+        return None
+
+    def _commit_preedit(self):
+        """Finish an IME composition before a click moves the caret.
+
+        Qt's text widgets do the same. commit() serves most platforms; on
+        Windows only reset() sends the composition as a synchronous commit.
+        Without a platform input method the shown preedit is inserted here.
+        """
+        if not self._preedit:
+            return
+        method = QApplication.inputMethod()
+        method.commit()
+        if self._preedit:
+            method.reset()
+        if self._preedit:
+            text = self._preedit
+            self._preedit = ""
+            self._preedit_formats = []
+            self._preedit_cursor = (0, True, None)
+            self._composition_cache = _UNSET
+            self.command.emit("insert", text)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
             self.setFocus()
@@ -618,13 +820,44 @@ class EditCanvas(QAbstractScrollArea):
             if self.highlight_pattern:
                 self.set_highlight_pattern("")
                 self.highlight_cleared.emit()
-            offset = self._offset_at(event.position().toPoint())
+            # Hit-test the row as drawn (with any preedit) before committing it.
+            point = event.position().toPoint()
+            offset = self._offset_at(point)
             if offset is not None:
-                self._drag_anchor = self.anchor if event.modifiers() & Qt.KeyboardModifier.ShiftModifier else offset
-                self.selection_requested.emit(self._drag_anchor, offset, self.page.revision)
+                revision = self.page.revision
+                # The first press can commit before a matching double-click
+                # arrives while the old page is still displayed.
+                self._pressed_preedit = (
+                    (self.page.start_offset, self._composition_geometry(), self._preedit,
+                     self.horizontalScrollBar().value() - self.text_origin())
+                    if self._preedit else None
+                )
+                self._commit_preedit()
+                self._drag_anchor = offset
+                # The controller maps these page offsets across the commit
+                # queued above; Shift keeps its own, current anchor.
+                extend = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+                self.selection_requested.emit(None if extend else offset, offset, revision)
             event.accept()
         else:
             super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        if (event.button() != Qt.MouseButton.LeftButton or self.page is None or not self.page.lines or
+                event.position().x() < self.text_origin() - 8):
+            # Outside the text a second click is just another press.
+            super().mouseDoubleClickEvent(event)
+            return
+        # The first press already placed the caret; select the word under the
+        # pointer, and do not let a small move while held replace it.
+        self._drag_anchor = None
+        point = event.position().toPoint()
+        target = self._word_target(point)
+        self._pressed_preedit = None
+        self._commit_preedit()
+        if target is not None:
+            self.command.emit("select_word", target)
+        event.accept()
 
     def _update_cursor(self, x):
         shape = Qt.CursorShape.IBeamCursor if x >= self.text_origin() - 8 else Qt.CursorShape.ArrowCursor
@@ -636,7 +869,8 @@ class EditCanvas(QAbstractScrollArea):
         if self._drag_anchor is not None and event.buttons() & Qt.MouseButton.LeftButton:
             offset = self._offset_at(event.position().toPoint())
             if offset is not None:
-                self.selection_requested.emit(self._drag_anchor, offset, self.page.revision)
+                # Keep the anchor the press set, even if the page moved since.
+                self.selection_requested.emit(None, offset, self.page.revision)
             event.accept()
         else:
             super().mouseMoveEvent(event)
@@ -696,13 +930,22 @@ class EditCanvas(QAbstractScrollArea):
             commands = {Qt.Key.Key_A: "select_all", Qt.Key.Key_C: "copy", Qt.Key.Key_X: "cut",
                         Qt.Key.Key_V: "paste", Qt.Key.Key_Z: "redo" if shift else "undo", Qt.Key.Key_Y: "redo",
                         Qt.Key.Key_Home: "document_home", Qt.Key.Key_End: "document_end"}
+            if not modifiers & (Qt.KeyboardModifier.AltModifier | Qt.KeyboardModifier.MetaModifier):
+                # Windows word and paragraph keys; Shift extends from the anchor.
+                commands.update({Qt.Key.Key_Left: "word_left", Qt.Key.Key_Right: "word_right",
+                                 Qt.Key.Key_Up: "paragraph_up", Qt.Key.Key_Down: "paragraph_down"})
+                if not shift:
+                    commands.update({Qt.Key.Key_Backspace: "delete_word_left",
+                                     Qt.Key.Key_Delete: "delete_word_right"})
             if key in commands:
                 self.command.emit(commands[key], shift)
                 event.accept()
                 return
         else:
+            # Page keys move by display rows; the scrollbar holds byte positions.
             commands = {Qt.Key.Key_Left: "left", Qt.Key.Key_Right: "right", Qt.Key.Key_Up: "up",
                         Qt.Key.Key_Down: "down", Qt.Key.Key_Home: "home", Qt.Key.Key_End: "end",
+                        Qt.Key.Key_PageUp: "page_up", Qt.Key.Key_PageDown: "page_down",
                         Qt.Key.Key_Backspace: "backspace", Qt.Key.Key_Delete: "delete"}
             if key in commands:
                 self.command.emit(commands[key], shift)

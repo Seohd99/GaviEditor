@@ -10,6 +10,7 @@ from gavi_desktop.search import (
     MAX_PATTERN,
     _boundary_in,
     count_utf8,
+    find_previous_utf8,
     find_utf8,
     iter_insensitive_matches,
     replace_all_utf8,
@@ -170,6 +171,31 @@ def reference_replace(data, spans, replacement):
     return b"".join(parts) + data[last:]
 
 
+def reference_previous_span(data, text, start, end, case_sensitive):
+    """Rightmost valid match in ``data[start:end]`` (allowing overlapping starts)."""
+    document = Reader(data)
+    spans = []
+    if case_sensitive:
+        needle = text.encode()
+        position = data.find(needle, start, end)
+        while position >= 0:
+            finish = position + len(needle)
+            if finish <= end and is_boundary(document, position) and is_boundary(document, finish):
+                spans.append((position, finish))
+            position = data.find(needle, position + 1, end)
+        return spans[-1] if spans else None
+    decoded = data[start:end].decode("utf-8", "surrogateescape")
+    pattern = re.compile(re.escape(text), re.IGNORECASE)
+    index = 0
+    while match := pattern.search(decoded, index):
+        begin = start + len(decoded[:match.start()].encode("utf-8", "surrogateescape"))
+        finish = begin + len(match.group().encode("utf-8", "surrogateescape"))
+        if is_boundary(document, begin) and is_boundary(document, finish):
+            spans.append((begin, finish))
+        index = match.start() + 1
+    return spans[-1] if spans else None
+
+
 KELVIN = chr(0x212A)  # KELVIN SIGN: 3 UTF-8 bytes that match "k" ignoring case.
 BOUNDARY_TOKENS = [
     b"\r", b"\n", b"a", "é".encode(), "가".encode(), "😀".encode(), "\U0010ffff".encode(),
@@ -226,6 +252,11 @@ def test_streaming_matches_whole_buffer_reference_at_every_seam(monkeypatch, chu
 
             if not case_sensitive:
                 assert list(iter_insensitive_matches(Reader(data), text, start, lambda: False)) == expected
+
+            prev_expected = reference_previous_span(data, text, 0, start, case_sensitive)
+            reader = Reader(data)
+            assert find_previous_utf8(reader, text, start, case_sensitive=case_sensitive) == prev_expected, context
+            assert max(reader.requests, default=0) <= chunk
 
 
 @pytest.mark.parametrize("case_sensitive", [True, False])
@@ -439,3 +470,43 @@ def test_public_iterator_still_reads_dense_input_once():
     spans = list(iter_insensitive_matches(reader, "A", 0, lambda: False))
     assert spans == [(index, index + 1) for index in range(1024)]
     assert reader.calls == [(0, 1024)]
+
+
+@pytest.mark.parametrize("case_sensitive", [True, False])
+def test_find_previous_utf8_crosses_chunks_handles_overlap_and_checks_changes(case_sensitive):
+    data = "한글".encode() + b" " + b"x" * (CHUNK - 1) + "한글".encode() + b"\r\naaa"
+    reader = Reader(data)
+    second = (CHUNK + 6, CHUNK + 12)
+    assert find_previous_utf8(reader, "한글", len(data), case_sensitive=case_sensitive) == second
+    assert max(reader.requests) <= CHUNK
+    # Searching near the end avoids scanning the whole prefix before the chunk.
+    assert find_previous_utf8(Reader(data), "aaa", len(data), case_sensitive=case_sensitive) == (len(data) - 3, len(data))
+    reader_tail = Reader(data)
+    assert find_previous_utf8(reader_tail, "aaa", len(data), case_sensitive=case_sensitive) == (len(data) - 3, len(data))
+    assert sum(reader_tail.requests) <= CHUNK
+
+    assert find_previous_utf8(reader, "한글", second[0], case_sensitive=case_sensitive) == (0, 6)
+    assert find_previous_utf8(reader, "한글", 0, case_sensitive=case_sensitive) is None
+    assert find_previous_utf8(Reader(b"aaa"), "AA" if not case_sensitive else "aa", 3,
+                              case_sensitive=case_sensitive) == (1, 3)
+
+    # CRLF split check and start bound.
+    crlf = Reader(b"a\r\nb\n")
+    assert find_previous_utf8(crlf, "\n", 4, case_sensitive=case_sensitive) is None
+    assert find_previous_utf8(crlf, "\n", 5, case_sensitive=case_sensitive) == (4, 5)
+    assert find_previous_utf8(crlf, "a", 5, start=1, case_sensitive=case_sensitive) is None
+
+    with pytest.raises(InterruptedError):
+        find_previous_utf8(reader, "한글", len(data), cancelled=lambda: True, case_sensitive=case_sensitive)
+
+    mutating = Reader(data)
+    original_read = mutating.read
+
+    def mutate(offset, length):
+        block = original_read(offset, length)
+        mutating.revision += 1
+        return block
+
+    mutating.read = mutate
+    with pytest.raises(OSError, match="변경"):
+        find_previous_utf8(mutating, "missing", len(data), case_sensitive=case_sensitive)

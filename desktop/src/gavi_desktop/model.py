@@ -5,7 +5,7 @@ import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 
 from .i18n import tr
 
@@ -125,8 +125,12 @@ class Page:
     truncated: bool
     at_end: bool = False
     boundary_uncertain: bool = False
-    # Byte offset of each line's first byte; empty when unknown (encoded views).
+    # Byte offset of each line's first byte; empty when unknown.
     line_starts: tuple[int, ...] = ()
+    # Source bytes of the shown lines from line_starts[0] and their encoding,
+    # so the read view maps columns to byte offsets without another read.
+    raw: bytes = field(default=b"", repr=False, compare=False)
+    encoding: str = "utf-8"
 
 
 def _page_window(reader, offset, limit):
@@ -192,7 +196,7 @@ def read_page(reader, offset, count, limit=MAX_READ):
     lines = tuple(lines[:count])
     first_break = bisect_right(breaks, pos)
     line_starts = (begin + pos, *(begin + item for item in breaks[first_break:first_break + len(lines) - 1]))
-    return Page(begin + pos, lines, next_offset, truncated, line_starts=line_starts[:len(lines)])
+    return Page(begin + pos, lines, next_offset, truncated, line_starts=line_starts[:len(lines)], raw=content)
 
 
 def read_viewport(reader, offset, count):
@@ -213,7 +217,7 @@ def read_viewport(reader, offset, count):
             page = read_page(reader, 0, count)
             clamped = True
     at_end = clamped or len(page.lines) >= count or offset >= reader.size
-    return Page(page.offset, page.lines, page.next_offset, page.truncated, at_end, line_starts=page.line_starts)
+    return replace(page, at_end=at_end)
 
 
 class ScrollCancelled(Exception):

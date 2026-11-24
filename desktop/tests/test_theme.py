@@ -10,9 +10,11 @@ from gavi_desktop import app as app_module
 from gavi_desktop import font_settings as fs
 from gavi_desktop import theme as theme_module
 from gavi_desktop.app import EditorWindow
+from gavi_desktop.csv_table import CsvTableModel, CsvTableView
 from gavi_desktop.font_dialog import FontSettingsDialog
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt
 from PySide6.QtGui import QColor, QFont
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMessageBox, QToolBar
 
 
@@ -218,6 +220,48 @@ def test_all_themes_produce_valid_palettes_stylesheets_and_icons():
         for icon_name in ("new", "open", "save", "undo", "redo", "text", "table", "split"):
             icon = theme_module.toolbar_icon(icon_name, theme.toolbar_text, theme.accent, theme.disabled_text)
             assert not icon.pixmap(QSize(16, 16)).isNull()
+
+
+def test_csv_header_separator_marks_resize_handle_in_every_theme():
+    app = qt_app()
+    model = CsvTableModel(1)
+    model.header = ("Name", "City", "Country")
+    model.columns = len(model.header)
+    model.complete = True
+    view = CsvTableView()
+    view.resize(480, 160)
+    view.setModel(model)
+    view.show()
+    try:
+        header = view.horizontalHeader()
+        viewport = header.viewport()
+        for code in theme_module.THEME_ORDER:
+            theme = theme_module.THEMES[code]
+            view.setStyleSheet(theme_module.build_stylesheet(theme))
+            app.processEvents()
+            edge = header.sectionViewportPosition(0) + header.sectionSize(0)
+            y = viewport.height() // 2
+            image = viewport.grab().toImage()
+            scale = image.devicePixelRatio()
+            assert image.pixelColor(int((edge - 1) * scale), int(y * scale)) == QColor(theme.csv_head_separator), code
+
+            handle = QPoint(edge - 1, y)
+            QTest.mouseMove(viewport, handle - QPoint(12, 0))
+            QTest.mouseMove(viewport, handle)
+            assert viewport.cursor().shape() == Qt.CursorShape.SplitHCursor, code
+
+        first_width, second_width = view.columnWidth(0), view.columnWidth(1)
+        target = handle + QPoint(24, 0)
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=handle)
+        QTest.mouseMove(viewport, target)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=target)
+        assert view.columnWidth(0) == first_width + 24
+        assert view.columnWidth(1) == second_width
+    finally:
+        view.close()
+        view.setStyleSheet("")
+        view.deleteLater()
+        app.sendPostedEvents(view, QEvent.Type.DeferredDelete)
 
 
 def test_window_chrome_colors_match_menu_bar_as_colorref():

@@ -9,16 +9,19 @@ extra reads.
 import codecs
 import re
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
+    QTabBar,
     QVBoxLayout,
 )
 
@@ -256,6 +259,91 @@ def find_utf8(reader, text, start=0, cancelled=lambda: False, *, case_sensitive=
     return found
 
 
+def find_previous_utf8(reader, text, end=None, cancelled=lambda: False, *, start=0, case_sensitive=True):
+    """Return the rightmost valid byte range in ``[start, end)``, or None.
+
+    Reads backwards in bounded ``CHUNK`` blocks, checking cancellation, size,
+    external changes and revision around every read.
+    """
+    needle = _encode_pattern(text)
+    size = reader.size
+    if end is None:
+        end = size
+    if not 0 <= start <= end <= size:
+        raise ValueError("invalid search offset")
+    revision = _revision(reader, None)
+
+    def poll():
+        if cancelled():
+            raise InterruptedError(tr("검색이 취소되었습니다."))
+
+    def check():
+        poll()
+        if reader.size != size or not reader.check_unchanged():
+            raise OSError(tr("검색 중 문서가 변경되었습니다."))
+        if revision is not None and getattr(reader, "revision", None) != revision:
+            raise OSError(tr("검색 중 문서가 변경되었습니다."))
+
+    check()
+    if start == end:
+        return None
+    rev_pattern = None if case_sensitive else re.compile(re.escape(text[::-1]), re.IGNORECASE)
+    # Python's re.IGNORECASE folds one code point to one code point (at most 4 UTF-8 bytes).
+    max_match_bytes = len(needle) if case_sensitive else len(text) * 4
+    origin = max(0, start - _CONTEXT)
+    read_start = min(size, end + _CONTEXT)
+    search_end = end
+    buf = b""
+    base = read_start
+    while True:
+        block_start = max(origin, read_start - CHUNK)
+        count = read_start - block_start
+        check()
+        block = reader.read(block_start, count)
+        if len(block) != count:
+            raise OSError(tr("검색 중 파일 읽기가 중단되었습니다."))
+        check()
+        buf = block + buf
+        base = block_start
+        read_start = block_start
+        final = read_start == origin
+        safe_begin = start if final else max(start, base + _CONTEXT)
+        lo = max(0, safe_begin - base)
+        hi = min(len(buf), search_end - base)
+        if lo < hi:
+            if case_sensitive:
+                pos = buf.rfind(needle, lo, hi)
+                while pos >= 0:
+                    poll()
+                    if _boundary_in(buf, pos) and _boundary_in(buf, pos + len(needle)):
+                        check()
+                        return base + pos, base + pos + len(needle)
+                    pos = buf.rfind(needle, lo, pos + len(needle) - 1)
+            else:
+                decoded = buf[lo:hi].decode("utf-8", "surrogateescape")
+                rev_decoded = decoded[::-1]
+                pos = cursor_rev = tail_bytes = 0
+                while (match := rev_pattern.search(rev_decoded, pos)) is not None:
+                    poll()
+                    r_start, r_end = match.span()
+                    tail_bytes += _byte_length(rev_decoded[cursor_rev:r_start])
+                    cursor_rev = r_start
+                    match_bytes = _byte_length(rev_decoded[r_start:r_end])
+                    finish = base + hi - tail_bytes
+                    begin = finish - match_bytes
+                    if _boundary_in(buf, begin - base) and _boundary_in(buf, finish - base):
+                        check()
+                        return begin, finish
+                    pos = r_start + 1
+        if final:
+            check()
+            return None
+        search_end = min(search_end, safe_begin - 1 + max_match_bytes)
+        keep_end = min(base + len(buf), search_end + _CONTEXT)
+        if keep_end < base + len(buf):
+            buf = buf[:keep_end - base]
+
+
 def count_utf8(reader, text, start=0, cancelled=lambda: False, *, case_sensitive=True):
     """Count non-overlapping UTF-8 matches and return (count, first_match)."""
     scan = _search_scan(reader, text, start, cancelled, case_sensitive)
@@ -295,31 +383,117 @@ def replace_all_utf8(reader, find_text, replace_text, output, *, start=0,
     return replaced
 
 
+FIND_SHORTCUT = "Ctrl+F"
+REPLACE_SHORTCUT = "Ctrl+H"
+# Keys that answer a prompt.
+_ANSWER_KEYS = frozenset((Qt.Key.Key_Return, Qt.Key.Key_Enter, Qt.Key.Key_Escape))
+
+
+class _HeldAnswerKeys(QObject):
+    """Ignore auto-repeat of Enter and Escape around a modal prompt.
+
+    A key held since before the prompt appeared (for example Enter held to
+    repeat "find next") must not answer it unseen, and the key that answered
+    it must not repeat into the window that regains focus, where an editor
+    would replace its selection with new lines. Repeats are swallowed until,
+    after the prompt has closed, a key is freshly pressed or released or a
+    mouse button is pressed.
+    """
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._prompt_open = True
+        self._active = True
+        QApplication.instance().installEventFilter(self)
+
+    def prompt_closed(self):
+        self._prompt_open = False
+
+    def eventFilter(self, _watched, event):
+        kind = event.type()
+        if kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            if event.isAutoRepeat():
+                return event.key() in _ANSWER_KEYS
+            if not self._prompt_open:
+                self._finish()
+        elif kind == QEvent.Type.MouseButtonPress and not self._prompt_open:
+            self._finish()
+        return False
+
+    def _finish(self):
+        if self._active:
+            self._active = False
+            QApplication.instance().removeEventFilter(self)
+            self.deleteLater()
+
+
+def ask_search_from_start(owner, *, backward=False):
+    """Ask, owned by ``owner``, whether to wrap around at the document boundary.
+
+    OK is the default button and has keyboard focus; Escape and Cancel close
+    the prompt only when chosen. Returns True for OK.
+    """
+    prompt = (tr("문서 처음에 도달했습니다. 끝에서부터 다시 찾으시겠습니까?")
+              if backward else tr("문서 끝에 도달했습니다. 처음부터 다시 찾으시겠습니까?"))
+    held = _HeldAnswerKeys(owner)
+    try:
+        choice = QMessageBox.question(
+            owner, tr("찾기"), prompt,
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Ok,
+        )
+    finally:
+        held.prompt_closed()
+    return choice == QMessageBox.StandardButton.Ok
+
+
 class FindReplaceDialog(QDialog):
+    """Non-modal find and replace window with a "Find" and a "Replace" tab.
+
+    Both tabs share one set of inputs, so switching never clears the search
+    text, the case option or the replacement; each tab only shows its own
+    inputs and actions. Enter, also when held down, always runs the default
+    "find next": the other actions are never auto-default, so replacing
+    happens only when a replace button is chosen explicitly.
+    """
+
+    FIND_TAB = 0
+    REPLACE_TAB = 1
+
     def __init__(self, window):
         super().__init__(window)
         self.editor = window
         self.setWindowTitle(tr("찾기 및 바꾸기"))
         self.setWindowModality(Qt.WindowModality.NonModal)
-        self.resize(480, 150)
+        self.mode_tabs = QTabBar(self)
+        self.mode_tabs.setExpanding(False)
+        for label, keys in ((tr("찾기"), FIND_SHORTCUT), (tr("바꾸기"), REPLACE_SHORTCUT)):
+            index = self.mode_tabs.addTab(label)
+            shortcut = QKeySequence(keys).toString(QKeySequence.SequenceFormat.NativeText)
+            self.mode_tabs.setTabToolTip(index, tr("{label} ({shortcut})", label=label, shortcut=shortcut))
         self.find_edit = QLineEdit(self)
-        self.match_case = QCheckBox(tr("대소문자 일치"), self)
-        self.match_case.setChecked(True)
         self.replace_edit = QLineEdit(self)
+        self.match_case = QCheckBox(tr("대소문자 일치(&C)"), self)
+        self.match_case.setChecked(True)
         self.status_label = QLabel(self)
-        self.find_next_button = QPushButton(tr("다음 찾기"), self)
+        self.find_prev_button = QPushButton(tr("이전 찾기(&P)"), self)
+        self.find_next_button = QPushButton(tr("다음 찾기(&F)"), self)
         self.find_next_button.setDefault(True)
-        self.select_all_button = QPushButton(tr("모두 선택"), self)
-        self.replace_button = QPushButton(tr("바꾸기"), self)
-        self.replace_all_button = QPushButton(tr("모두 바꾸기"), self)
+        self.select_all_button = QPushButton(tr("모두 선택(&A)"), self)
+        self.replace_button = QPushButton(tr("바꾸기(&R)"), self)
+        self.replace_all_button = QPushButton(tr("모두 바꾸기(&A)"), self)
         self.close_button = QPushButton(tr("닫기"), self)
+        # A clicked button keeps focus; Enter must still mean "find next".
+        for button in (self.find_prev_button, self.select_all_button, self.replace_button, self.replace_all_button):
+            button.setAutoDefault(False)
 
-        form = QFormLayout()
-        form.addRow(tr("찾을 텍스트"), self.find_edit)
-        form.addRow("", self.match_case)
-        form.addRow(tr("바꿀 텍스트"), self.replace_edit)
+        self._form = QFormLayout()
+        self._form.addRow(tr("찾을 텍스트"), self.find_edit)
+        self._form.addRow(tr("바꿀 텍스트"), self.replace_edit)
+        self._form.addRow("", self.match_case)
 
         buttons = QHBoxLayout()
+        buttons.addWidget(self.find_prev_button)
         buttons.addWidget(self.find_next_button)
         buttons.addWidget(self.select_all_button)
         buttons.addWidget(self.replace_button)
@@ -328,16 +502,50 @@ class FindReplaceDialog(QDialog):
         buttons.addWidget(self.close_button)
 
         layout = QVBoxLayout(self)
-        layout.addLayout(form)
+        layout.addWidget(self.mode_tabs)
+        layout.addLayout(self._form)
         layout.addWidget(self.status_label)
+        layout.addStretch(1)
         layout.addLayout(buttons)
 
+        self.mode_tabs.currentChanged.connect(self._show_mode)
+        self.find_prev_button.clicked.connect(self.find_previous)
         self.find_next_button.clicked.connect(self.find_next)
         QShortcut(QKeySequence("F3"), self).activated.connect(self.find_next)
+        QShortcut(QKeySequence("Shift+F3"), self).activated.connect(self.find_previous)
+        QShortcut(QKeySequence(FIND_SHORTCUT), self).activated.connect(lambda: self.switch_mode(False))
+        QShortcut(QKeySequence(REPLACE_SHORTCUT), self).activated.connect(lambda: self.switch_mode(True))
+        for key in ("Ctrl+Tab", "Ctrl+Shift+Tab"):
+            QShortcut(QKeySequence(key), self).activated.connect(lambda: self.switch_mode(not self.is_replace_mode()))
         self.select_all_button.clicked.connect(self.select_all_matches)
         self.replace_button.clicked.connect(self.replace_one)
         self.replace_all_button.clicked.connect(self.replace_all)
         self.close_button.clicked.connect(self.close)
+        # Size for the taller tab so switching tabs does not resize the window.
+        self._show_mode(self.REPLACE_TAB)
+        hint = self.sizeHint()
+        self.resize(max(480, hint.width()), hint.height())
+        self._show_mode(self.FIND_TAB)
+
+    def is_replace_mode(self):
+        return self.mode_tabs.currentIndex() == self.REPLACE_TAB
+
+    def _show_mode(self, index):
+        replace = index == self.REPLACE_TAB
+        focus = self.focusWidget()
+        self._form.setRowVisible(self.replace_edit, replace)
+        self.select_all_button.setVisible(not replace)
+        self.replace_button.setVisible(replace)
+        self.replace_all_button.setVisible(replace)
+        if focus is not None and not focus.isVisibleTo(self):
+            self.find_edit.setFocus()
+
+    def switch_mode(self, replace):
+        """Show the find or replace tab and focus its input, keeping every input."""
+        self.mode_tabs.setCurrentIndex(self.REPLACE_TAB if replace else self.FIND_TAB)
+        target = self.replace_edit if replace and self.find_edit.text() else self.find_edit
+        target.setFocus()
+        target.selectAll()
 
     def _require_find_text(self):
         text = self.find_edit.text()
@@ -356,6 +564,11 @@ class FindReplaceDialog(QDialog):
         if text is not None:
             self.editor.find_with_text(text, case_sensitive=self.match_case.isChecked())
 
+    def find_previous(self):
+        text = self._require_find_text()
+        if text is not None:
+            self.editor.find_with_text(text, case_sensitive=self.match_case.isChecked(), backward=True)
+
     def select_all_matches(self):
         text = self._require_find_text()
         if text is not None:
@@ -372,17 +585,20 @@ class FindReplaceDialog(QDialog):
             self.editor.replace_all_current(text, self.replace_edit.text(), case_sensitive=self.match_case.isChecked())
 
     def open_with_text(self, text="", *, focus_replace=False, case_sensitive=True):
-        if text:
-            self.find_edit.setText(text)
-        self.match_case.setChecked(case_sensitive)
-        self.status_label.setText("")
+        """Show the find or the replace tab.
+
+        A hidden dialog starts from the document's last search; an open one
+        keeps what was entered and only switches tabs.
+        """
+        if not self.isVisible():
+            if text:
+                self.find_edit.setText(text)
+            self.match_case.setChecked(case_sensitive)
+            self.status_label.setText("")
         self.show()
         self.raise_()
         self.activateWindow()
-        target = self.replace_edit if focus_replace else self.find_edit
-        target.setFocus()
-        target.selectAll()
+        self.switch_mode(focus_replace)
 
     def set_status(self, message):
         self.status_label.setText(message or "")
-
