@@ -3,13 +3,14 @@
 from bisect import bisect_left
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import replace
 from itertools import pairwise
 from threading import Event, RLock
 
 from PySide6.QtCore import QObject, Signal
 
-from .csv_records import CsvPageStore, detect_separator
+from .csv_records import MAX_PAGE_ROWS, CsvPageStore, detect_separator
 from .edit_page import (
     MAX_COLUMNS,
     PAGE_BYTES,
@@ -47,6 +48,7 @@ class EditController(QObject):
     csv_config_failed = Signal(int, str)
     csv_page_ready = Signal(object, object)
     csv_page_failed = Signal(object, str)
+    csv_filter_progress = Signal(object, object, object)
     csv_edited = Signal(int)
     csv_edit_failed = Signal(str)
     csv_cell_page_ready = Signal(object, object, object)
@@ -111,10 +113,13 @@ class EditController(QObject):
         self._submit(self._open, self._factory, self._path)
 
     def _submit(self, operation, *args):
+        return self._enqueue(self._run, operation, args)
+
+    def _enqueue(self, run, *args):
         with self._lock:
             if self._closed:
                 return False
-            future = self._pool.submit(self._run, operation, args)
+            future = self._pool.submit(run, *args)
             self._active.add(future)
             future.add_done_callback(self._forget)
             return True
@@ -155,6 +160,7 @@ class EditController(QObject):
 
     def _dispose(self):
         self._position_pool.shutdown(wait=True, cancel_futures=True)
+        self._close_csv_store()
         session, self._session = self._session, None
         if session is not None:
             from .encoded_document import EncodedDocument
@@ -920,15 +926,17 @@ class EditController(QObject):
         self._search_cancel.set()
         return self._submit(self._normalize_newlines, newline, conversion_control, edit_control)
 
-    def csv_configure(self, separator, generation):
+    def csv_configure(self, separator, generation, query=None, sort=None):
         with self._lock:
             self._csv_cancel.set()
             self._csv_cancel = Event()
-            cancellation = self._csv_cancel
-        return self._submit(self._csv_configure, separator, generation, cancellation)
+            return self._submit(self._csv_configure, separator, generation, query, sort, self._csv_cancel)
 
-    def csv_page(self, start, token):
-        return self._submit(self._csv_page, start, token, self._csv_cancel)
+    def csv_page(self, start, token, count=MAX_PAGE_ROWS):
+        return self._submit(self._csv_page, start, token, count, self._csv_cancel)
+
+    def csv_filter_step(self, token):
+        return self._enqueue(self._csv_filter_step, token, self._csv_cancel)
 
     def csv_edit(self, row, column, value, revision):
         return self._submit(self._csv_edit, row, column, value, revision)
@@ -950,16 +958,23 @@ class EditController(QObject):
     def csv_cancel(self):
         with self._lock:
             self._csv_cancel.set()
+            self._enqueue(self._close_csv_store)
 
-    def _csv_configure(self, separator, generation, cancellation):
+    def _close_csv_store(self):
+        store, self._csv_store = self._csv_store, None
+        if store is not None:
+            store.close()
+
+    def _csv_configure(self, separator, generation, query, sort, cancellation):
         if cancellation.is_set():
             return _NO_PUBLISH
         try:
+            self._close_csv_store()
             if separator == b"auto":
                 separator = detect_separator(self._session.document)
             if cancellation.is_set():
                 return _NO_PUBLISH
-            self._csv_store = CsvPageStore(self._session, separator)
+            self._csv_store = CsvPageStore(self._session, separator, query, sort)
         except Exception as exc:  # noqa: BLE001 - keep the text view available
             self.csv_config_failed.emit(generation, error_text(exc))
             return _NO_PUBLISH
@@ -967,16 +982,31 @@ class EditController(QObject):
         self.csv_ready.emit(generation, separator)
         return _NO_PUBLISH
 
-    def _csv_page(self, start, token, cancellation):
+    def _csv_page(self, start, token, count, cancellation):
         try:
             if self._csv_store is None or token[0] != self._csv_generation:
                 return _NO_PUBLISH
-            page = self._csv_store.page(start, cancelled=cancellation.is_set)
+            page = self._csv_store.page(start, count, cancelled=cancellation.is_set)
         except Exception as exc:  # noqa: BLE001 - report asynchronous page errors to the model
             self.csv_page_failed.emit(token, error_text(exc))
             return _NO_PUBLISH
         self.csv_page_ready.emit(token, page)
         return _NO_PUBLISH
+
+    def _csv_filter_step(self, token, cancellation):
+        if cancellation.is_set() or self._csv_store is None or token[0] != self._csv_generation:
+            return
+        try:
+            progress = self._csv_store.advance_filter(cancellation.is_set)
+        except Exception as exc:  # noqa: BLE001 - report native, disk and CSV errors to the pane
+            if self._csv_store.sort is not None:
+                with suppress(OSError):
+                    self._csv_store.close()
+            if not cancellation.is_set():
+                self.csv_filter_progress.emit(token, None, error_text(exc))
+            return
+        if not cancellation.is_set():
+            self.csv_filter_progress.emit(token, progress, None)
 
     def _csv_edit(self, row, column, value, revision):
         try:

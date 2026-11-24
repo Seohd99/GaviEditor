@@ -66,6 +66,12 @@ ERRORS_KO = {
     "staging write did not complete": "임시 파일 쓰기를 완료하지 못했습니다.",
     # CSV
     "document changed during CSV read": "CSV를 읽는 중 문서가 변경되었습니다.",
+    "invalid CSV filter column or query size": "열 번호가 유효하지 않거나 필터 조건이 너무 깁니다.",
+    "invalid CSV filter input chunk": "CSV 필터에 잘못된 읽기 범위를 전달했습니다.",
+    "invalid CSV sort column": "정렬할 열 번호가 유효하지 않습니다.",
+    "invalid CSV sort index": "CSV 정렬 결과를 읽을 수 없습니다.",
+    "invalid CSV sort state": "CSV 정렬 상태가 올바르지 않습니다.",
+    "CSV sort key exceeds 1 MiB": "정렬할 셀의 값은 최대 1 MiB까지 지원합니다.",
     "document revision changed during CSV read": "CSV를 읽는 중 문서가 변경되었습니다.",
     "record has too many fields": "레코드의 필드가 너무 많습니다.",
     "unexpected byte after closing quote": "닫는 따옴표 뒤에 예상하지 못한 문자가 있습니다.",

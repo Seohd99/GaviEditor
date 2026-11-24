@@ -21,6 +21,7 @@ MAX_CACHE_ROWS = 128
 MAX_CACHE_BYTES = 2 * 1024 * 1024
 MAX_COPY_BYTES = 1024 * 1024
 MAX_COPY_CELLS = 100_000
+FILTER_PAGE_ROWS = 4096
 
 
 def _record_weight(record):
@@ -49,6 +50,11 @@ class CsvTableModel(QAbstractTableModel):
         self.pending = set()
         self.stale = set()
         self._edit_backup = None
+        self.filter_query = None
+        self.sort_query = None
+        self.filter_task = None
+        self.filter_progress = None
+        self.filter_start = 0
 
     def rowCount(self, parent=None):
         return 0 if parent is not None and parent.isValid() else self.known
@@ -60,8 +66,12 @@ class CsvTableModel(QAbstractTableModel):
         if role != Qt.ItemDataRole.DisplayRole:
             return None
         if orientation == Qt.Orientation.Vertical:
-            return section + 1
+            return self.filter_start + section + 1
         return self.header[section] if section < len(self.header) else str(section + 1)
+
+    @property
+    def indexed(self):
+        return self.filter_query is not None or self.sort_query is not None
 
     def _request(self, start, grow=False):
         if self.failed:
@@ -75,7 +85,8 @@ class CsvTableModel(QAbstractTableModel):
         self.request_page.emit(start, token)
 
     def canFetchMore(self, parent=None):
-        return (parent is None or not parent.isValid()) and not self.complete and not self.failed and not any(t[3] for t in self.pending)
+        return (not self.indexed and (parent is None or not parent.isValid()) and
+                not self.complete and not self.failed and not any(t[3] for t in self.pending))
 
     def fetchMore(self, parent=None):
         if self.canFetchMore(parent):
@@ -162,14 +173,14 @@ class CsvTableModel(QAbstractTableModel):
             self.beginInsertColumns(QModelIndex(), self.columns, columns - 1)
             self.columns = columns
             self.endInsertColumns()
-        elif page.start == 0 and page.complete and columns < self.columns:
+        elif not self.indexed and page.start == 0 and page.complete and columns < self.columns:
             self.beginRemoveColumns(QModelIndex(), columns, self.columns - 1)
             self.columns = columns
             self.endRemoveColumns()
         if self.columns and self.header != old_header:
             self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self.columns - 1)
         for row in page.rows:
-            number = row.number - 1
+            number = row.number - 1 - self.filter_start
             self.stale.discard(number)
             previous = self.cache.pop(number, None)
             if previous is not None:
@@ -182,27 +193,90 @@ class CsvTableModel(QAbstractTableModel):
                 old_key, old = self.cache.popitem(last=False)
                 self.stale.discard(old_key)
                 self.cache_bytes -= _record_weight(old)
-        end_row = page.start + len(page.rows)
-        if end_row > self.known and ((token[3] and page.start == self.known) or
-                                     (page.complete and page.start <= self.known)):
-            self.beginInsertRows(QModelIndex(), self.known, end_row - 1)
-            self.known = end_row
-            self.endInsertRows()
-        elif page.complete and end_row < self.known:
-            self.beginRemoveRows(QModelIndex(), end_row, self.known - 1)
-            self.known = end_row
-            self.endRemoveRows()
-            for key in [row for row in self.cache if row >= end_row]:
-                self.stale.discard(key)
-                self.cache_bytes -= _record_weight(self.cache.pop(key))
-        if page.complete and end_row >= self.known:
-            self.complete = True
+        page_start = page.start - self.filter_start
+        end_row = page_start + len(page.rows)
+        if not self.indexed:
+            if end_row > self.known and ((token[3] and page.start == self.known) or
+                                         (page.complete and page.start <= self.known)):
+                self._insert_rows(end_row)
+            elif page.complete and end_row < self.known:
+                self.beginRemoveRows(QModelIndex(), end_row, self.known - 1)
+                self.known = end_row
+                self.endRemoveRows()
+                for key in [row for row in self.cache if row >= end_row]:
+                    self.stale.discard(key)
+                    self.cache_bytes -= _record_weight(self.cache.pop(key))
+            if page.complete and end_row >= self.known:
+                self.complete = True
         if self.known and self.columns:
-            first = min(page.start, self.known - 1)
-            last = min(self.known - 1, page.start + MAX_PAGE_ROWS - 1)
+            first = min(page_start, self.known - 1)
+            last = min(self.known - 1, page_start + MAX_PAGE_ROWS - 1)
             if first <= last:
                 self.dataChanged.emit(self.index(first, 0), self.index(last, self.columns - 1))
         self.page_settled.emit()
+
+    def _insert_rows(self, count):
+        self.beginInsertRows(QModelIndex(), self.known, count - 1)
+        self.known = count
+        self.endInsertRows()
+
+    def set_row_order(self, generation, query, sort):
+        self.generation = generation
+        self.filter_query = query
+        self.sort_query = sort
+        self.revision = None
+        self.filter_progress = None
+        self.filter_start = 0
+        self.complete = True  # Wait for the new worker configuration before fetching.
+        self.failed = self.editing = False
+        self._edit_backup = None
+        self._clear_rows()
+
+    def _clear_rows(self):
+        previous_count = self.known
+        if previous_count:
+            self.beginRemoveRows(QModelIndex(), 0, previous_count - 1)
+        self.known = 0
+        self.filter_task = None
+        self.pending.clear()
+        self.cache.clear()
+        self.stale.clear()
+        self.cache_bytes = 0
+        if previous_count:
+            self.endRemoveRows()
+
+    def receive_filter_progress(self, progress):
+        self.reset_revision(progress.revision)
+        self.filter_progress = progress
+        if progress.header != self.header:
+            self.header = progress.header
+            if len(self.header) > self.columns:
+                self.beginInsertColumns(QModelIndex(), self.columns, len(self.header) - 1)
+                self.columns = len(self.header)
+                self.endInsertColumns()
+            if self.columns:
+                self.headerDataChanged.emit(Qt.Orientation.Horizontal, 0, self.columns - 1)
+        self._reveal_filter_page()
+        self.complete = progress.complete
+        self.page_settled.emit()
+
+    def _reveal_filter_page(self):
+        count = min(FILTER_PAGE_ROWS, self.filter_progress.count - self.filter_start)
+        if count > self.known:
+            self._insert_rows(count)
+
+    def can_move_filter_page(self, direction):
+        start = self.filter_start + direction * FILTER_PAGE_ROWS
+        return self.filter_progress is not None and 0 <= start < self.filter_progress.count
+
+    def move_filter_page(self, direction):
+        if not self.can_move_filter_page(direction):
+            return False
+        self.epoch += 1
+        self._clear_rows()
+        self.filter_start += direction * FILTER_PAGE_ROWS
+        self._reveal_filter_page()
+        return True
 
     def receive_error(self, token, message):
         self.pending.discard(token)
@@ -231,6 +305,11 @@ class CsvTableModel(QAbstractTableModel):
         self.revision = revision
         self.complete = self.failed = self.editing = False
         self._edit_backup = None
+        if self.indexed:
+            self.filter_progress = None
+            self.filter_start = 0
+            self._clear_rows()
+            return
         self.pending.clear()
         self.stale = set(self.cache)
         if not self.known:

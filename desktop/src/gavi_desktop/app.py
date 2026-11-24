@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QInputDialog,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QSizePolicy,
@@ -51,6 +52,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .csv_filter import CsvFilterQuery
+from .csv_records import MAX_PAGE_ROWS
+from .csv_sort import CsvSortQuery
 from .documents import DocumentRegistry, RegistrationDeferred
 from .editing import MAX_CLIPBOARD_BYTES
 from .font_settings import TAB_WIDTHS, current_font, current_theme, font_settings
@@ -1200,6 +1204,7 @@ class Window(QMainWindow):
         self._cell_dialog = None
         self._csv_pending = None
         self._csv_generation = 0
+        self._csv_separator = None
         file_menu = self.menuBar().addMenu(tr("파일"))
         self._action(file_menu, tr("열기…"), "Ctrl+O", self.open_dialog)
         move_menu = self.menuBar().addMenu(tr("이동"))
@@ -1396,6 +1401,7 @@ class Window(QMainWindow):
         controller.csv_config_failed.connect(self._csv_config_failed)
         controller.csv_page_ready.connect(self._csv_page_ready)
         controller.csv_page_failed.connect(self._csv_page_failed)
+        controller.csv_filter_progress.connect(self._csv_filter_progress)
         controller.csv_edited.connect(self._csv_edited)
         controller.csv_edit_failed.connect(self._csv_edit_failed)
         if open_control is not None:
@@ -1506,6 +1512,7 @@ class Window(QMainWindow):
         if self.csv_model is not None:
             self.csv_model.reset_revision(page.revision)
             self.csv_view.setEnabled(not self.edit_saving)
+            self._scan_csv_filter()
         if self._csv_pending is not None:
             separator = self._csv_pending
             self._csv_pending = None
@@ -1573,6 +1580,9 @@ class Window(QMainWindow):
             self._render_edit_status()
 
     def _render_edit_status(self):
+        if self.csv_model is not None and self.csv_model.indexed:
+            self._show_csv_filter_status()
+            return
         if self._position_key is None:
             return
         byte_label = tr("편집 UTF-8 바이트") if self._edit_converted else tr("바이트")
@@ -2108,6 +2118,9 @@ class Window(QMainWindow):
         view = CsvTableView(self.viewer.viewport())
         view.setGeometry(self.viewer.viewport().rect())
         view.setModel(model)
+        header = view.horizontalHeader()
+        header.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        header.customContextMenuRequested.connect(self._csv_header_menu)
         model.request_page.connect(self._csv_request_page)
         model.request_edit.connect(self._csv_request_edit)
         model.error.connect(lambda message: QMessageBox.warning(self, tr("표 오류"), message))
@@ -2119,6 +2132,160 @@ class Window(QMainWindow):
         self.view_mode_changed.emit()
         if self.edit_controller.csv_configure(separator, generation):
             self.edit_pending += 1
+
+    def _csv_header_menu(self, position):
+        from .csv_table import FILTER_PAGE_ROWS
+
+        model, view = self.csv_model, self.csv_view
+        if model is None or not self._csv_separator or self.edit_saving:
+            return
+        header = view.horizontalHeader()
+        column = header.logicalIndexAt(position)
+        menu = QMenu(view)
+        sort_menu = menu.addMenu(tr("이 열 정렬"))
+        sort_menu.setEnabled(column >= 0)
+        for label, descending, integers in (
+            (tr("텍스트 오름차순"), False, False),
+            (tr("텍스트 내림차순"), True, False),
+            (tr("정수 오름차순"), False, True),
+            (tr("정수 내림차순"), True, True),
+        ):
+            choice = CsvSortQuery(column, descending, integers)
+            sort_menu.addAction(label).triggered.connect(lambda checked=False, value=choice: self._set_csv_sort(value))
+        clear_sort = menu.addAction(tr("열 정렬 해제"))
+        clear_sort.setEnabled(model.sort_query is not None)
+        clear_sort.triggered.connect(lambda: self._set_csv_sort(None))
+        menu.addSeparator()
+        exact = menu.addAction(tr("이 열에서 정확히 일치…"))
+        contains = menu.addAction(tr("이 열에서 포함하는 값…"))
+        exact.setEnabled(column >= 0)
+        contains.setEnabled(column >= 0)
+        menu.addSeparator()
+        previous = menu.addAction(tr("이전 결과 페이지") if model.sort_query is not None else tr("이전 필터 결과 페이지"))
+        following = menu.addAction(tr("다음 결과 페이지") if model.sort_query is not None else tr("다음 필터 결과 페이지"))
+        jump = menu.addAction(tr("결과 페이지로 이동…") if model.sort_query is not None else tr("필터 결과 페이지로 이동…"))
+        clear = menu.addAction(tr("열 필터 해제"))
+        previous.setEnabled(model.can_move_filter_page(-1))
+        following.setEnabled(model.can_move_filter_page(1))
+        jump.setEnabled(model.filter_progress is not None and model.filter_progress.count > FILTER_PAGE_ROWS)
+        clear.setEnabled(model.filter_query is not None)
+        exact.triggered.connect(lambda: self._prompt_csv_filter(column, False))
+        contains.triggered.connect(lambda: self._prompt_csv_filter(column, True))
+        previous.triggered.connect(lambda: self._move_csv_filter_page(-1))
+        following.triggered.connect(lambda: self._move_csv_filter_page(1))
+        jump.triggered.connect(self._jump_csv_filter_page)
+        clear.triggered.connect(lambda: self._set_csv_filter(None))
+        menu.aboutToHide.connect(menu.deleteLater)
+        menu.popup(header.viewport().mapToGlobal(position))
+
+    def _prompt_csv_filter(self, column, contains):
+        model = self.csv_model
+        label = (model.header[column] if column < len(model.header) else str(column + 1))[:80]
+        prompt = (tr("{column} 열에 포함할 값을 입력하세요.", column=label) if contains else
+                  tr("{column} 열에 일치할 값을 입력하세요.", column=label))
+        text, accepted = QInputDialog.getText(self, tr("열 필터"), prompt)
+        if accepted and self.csv_model is model:
+            self._set_csv_filter(CsvFilterQuery(column, text, contains))
+
+    def _move_csv_filter_page(self, direction):
+        if self._csv_filter_can_change() and self.csv_model.move_filter_page(direction):
+            self.csv_view.scrollToTop()
+            self._show_csv_filter_status()
+            self._scan_csv_filter()
+
+    def _jump_csv_filter_page(self):
+        from .csv_table import FILTER_PAGE_ROWS
+
+        model = self.csv_model
+        if model is None or model.filter_progress is None:
+            return
+        current = model.filter_start // FILTER_PAGE_ROWS + 1
+        pages = (model.filter_progress.count + FILTER_PAGE_ROWS - 1) // FILTER_PAGE_ROWS
+        text, accepted = QInputDialog.getText(
+            self, tr("결과 페이지로 이동…"), tr("페이지 번호를 입력하세요 (1~{pages}).", pages=pages),
+        )
+        if not accepted or self.csv_model is not model:
+            return
+        try:
+            target = int(text)
+        except ValueError:
+            target = 0
+        if not 1 <= target <= pages:
+            QMessageBox.warning(self, tr("열 필터"), tr("페이지 번호를 입력하세요 (1~{pages}).", pages=pages))
+        elif target != current:
+            self._move_csv_filter_page(target - current)
+
+    def _csv_filter_can_change(self):
+        if self.csv_view is None or self.edit_saving:
+            return False
+        if self.csv_view.commit_editor() and not self.csv_model.editing:
+            return True
+        QMessageBox.warning(self, tr("열 필터"), tr("셀 편집이 끝난 뒤 다시 시도하세요."))
+        return False
+
+    def _set_csv_filter(self, query):
+        if self.csv_model is not None:
+            self._set_csv_row_order(query, self.csv_model.sort_query)
+
+    def _set_csv_sort(self, sort):
+        if self.csv_model is not None:
+            self._set_csv_row_order(self.csv_model.filter_query, sort)
+
+    def _set_csv_row_order(self, query, sort):
+        if not self._csv_separator or not self._csv_filter_can_change():
+            return
+        self._csv_generation += 1
+        self.csv_model.set_row_order(self._csv_generation, query, sort)
+        if self.edit_controller.csv_configure(self._csv_separator, self._csv_generation, query, sort):
+            self.edit_pending += 1
+        if sort is not None:
+            self.statusBar().showMessage(tr("열 정렬 준비 중…"))
+        elif query is not None:
+            self.statusBar().showMessage(tr("열 필터 준비 중…"))
+
+    def _scan_csv_filter(self):
+        model = self.csv_model
+        if (model is None or not model.indexed or model.filter_task is not None or
+                model.complete or model.failed or self._closed):
+            return
+        token = (model.generation, model.epoch)
+        if self.edit_controller.csv_filter_step(token):
+            model.filter_task = token
+
+    def _csv_filter_progress(self, token, progress, message):
+        model = self.csv_model
+        if model is None or model.filter_task != token:
+            return
+        model.filter_task = None
+        if message is not None:
+            model.failed = True
+            self.statusBar().showMessage(message)
+            QMessageBox.warning(self, tr("열 정렬") if model.sort_query is not None else tr("열 필터"), message)
+            return
+        model.receive_filter_progress(progress)
+        self._show_csv_filter_status()
+        self._scan_csv_filter()
+
+    def _show_csv_filter_status(self):
+        model = self.csv_model
+        progress = model.filter_progress
+        if progress is None:
+            return
+        percent = 100 if progress.complete else progress.scanned * 100 // max(1, progress.size)
+        count = f"{progress.count:,}"
+        if model.sort_query is None:
+            message = tr("열 {column} 필터 | {percent}% | {count}행 일치", column=model.filter_query.column + 1,
+                         percent=percent, count=count)
+        elif progress.complete:
+            message = tr("열 {column} 정렬 | {count}행", column=model.sort_query.column + 1, count=count)
+        elif progress.scanned == progress.size:
+            message = tr("열 {column} 정렬 결과 병합 중…", column=model.sort_query.column + 1)
+        else:
+            message = tr("열 {column} 정렬 | {percent}%", column=model.sort_query.column + 1, percent=percent)
+        if model.known:
+            message += tr(" | 결과 {first}–{last}행", first=f"{model.filter_start + 1:,}",
+                          last=f"{model.filter_start + model.known:,}")
+        self.statusBar().showMessage(message)
 
     def show_csv_cell(self):
         if self.csv_view is None or self.csv_model is None or self.edit_saving:
@@ -2168,6 +2335,7 @@ class Window(QMainWindow):
             self.csv_view.deleteLater()
             self.csv_model.deleteLater()
             self.csv_view = self.csv_model = None
+            self._csv_separator = None
             self.edit_canvas.show()
             self.edit_canvas.setFocus()
             self._render_edit_status()
@@ -2176,6 +2344,11 @@ class Window(QMainWindow):
 
     def _csv_ready(self, generation, separator):
         if self.csv_model is not None and self.csv_model.generation == generation:
+            self._csv_separator = separator
+            self.csv_model.complete = False
+            if self.csv_model.indexed:
+                self._scan_csv_filter()
+                return
             label = tr("탭") if separator == b"\t" else tr("쉼표")
             self.statusBar().showMessage(tr("표 보기 | 구분자 {separator}", separator=label))
             self.csv_model.fetchMore()
@@ -2186,16 +2359,19 @@ class Window(QMainWindow):
             QMessageBox.warning(self, tr("표 오류"), message)
 
     def _csv_request_page(self, start, token):
-        if self.edit_controller.csv_page(start, token):
+        model = self.csv_model
+        count = min(MAX_PAGE_ROWS, model.known - start) if model.indexed else MAX_PAGE_ROWS
+        if self.edit_controller.csv_page(model.filter_start + start, token, count):
             self.edit_pending += 1
 
     def _csv_request_edit(self, row, column, value, revision):
-        if self.edit_controller.csv_edit(row, column, value, revision):
+        if self.edit_controller.csv_edit(self.csv_model.filter_start + row, column, value, revision):
             self.edit_pending += 1
 
     def _csv_page_ready(self, token, page):
         if self.csv_model is not None:
             self.csv_model.receive_page(token, page)
+            self._scan_csv_filter()
 
     def _csv_page_failed(self, token, message):
         model = self.csv_model
@@ -2208,6 +2384,7 @@ class Window(QMainWindow):
     def _csv_edited(self, revision):
         if self.csv_model is not None:
             self.csv_model.reset_revision(revision)
+            self._scan_csv_filter()
 
     def _csv_edit_failed(self, message):
         if self.csv_model is not None:

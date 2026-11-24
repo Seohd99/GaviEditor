@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
+mod csv_filter;
+mod csv_sort;
 pub mod edit_document;
 mod file_identity;
 pub mod piece_tree;
@@ -941,6 +943,8 @@ impl EditableDocument {
 
 #[pymodule]
 fn gavi_core(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_class::<csv_filter::CsvColumnScanner>()?;
+    module.add_class::<csv_sort::CsvColumnSorter>()?;
     module.add_class::<FileReader>()?;
     module.add_class::<EditableDocument>()?;
     module.add_class::<SaveControl>()?;

@@ -4,6 +4,8 @@ import random
 
 import pytest
 from gavi_desktop import csv_records as model
+from gavi_desktop.csv_filter import CsvFilterIndex, CsvFilterQuery
+from gavi_desktop.csv_sort import CsvSortIndex, CsvSortQuery
 from gavi_desktop.editing import EditingSession
 
 
@@ -23,6 +25,86 @@ class Reader:
 
     def check_unchanged(self):
         return True
+
+
+def test_native_filter_index_is_interruptible_and_rejects_stale_document(tmp_path):
+    core = pytest.importorskip("gavi_core")
+    if not hasattr(core, "CsvColumnScanner"):
+        pytest.skip("native CSV filter extension not built")
+    path = tmp_path / "rows.tsv"
+    header, row = b"id\tstatus\r\n", 'a\t"한글\t값"\r\n'.encode()
+    path.write_bytes(header + row * (core.CsvColumnScanner.CHUNK_BYTES // len(row) + 8))
+    document = core.EditableDocument(path)
+    index = CsvFilterIndex(document, b"\t", CsvFilterQuery(1, "글\t값", True))
+    try:
+        index.advance(lambda: False)
+        assert not index.complete and index.count >= 3
+        assert index.offsets(1, 2) == (len(header) + len(row), len(header) + 2 * len(row))
+        scanned, count = index.scanned, index.count
+        with pytest.raises(InterruptedError):
+            index.advance(lambda: True)
+        assert (index.scanned, index.count) == (scanned, count)
+        document.replace(0, 1, b"x")
+        with pytest.raises(OSError, match="changed"):
+            index.advance(lambda: False)
+        assert (index.scanned, index.count) == (scanned, count)
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize(("integers", "descending", "expected"), [
+    (True, False, (b"negative", b"first", b"second", b"ten", b"invalid", b"missing")),
+    (True, True, (b"ten", b"first", b"second", b"negative", b"invalid", b"missing")),
+    (False, False, (b"negative", b"ten", b"first", b"second", b"invalid", b"missing")),
+    (False, True, (b"invalid", b"first", b"second", b"ten", b"negative", b"missing")),
+])
+def test_native_sort_orders_quoted_cells_and_preserves_ties(tmp_path, integers, descending, expected):
+    core = pytest.importorskip("gavi_core")
+    if not hasattr(core, "CsvColumnSorter"):
+        pytest.skip("native CSV sort extension not built")
+    path = tmp_path / "rows.csv"
+    rows = (b'ten,"10",keep\r\n', b'first,2,"keep,\r\nquoted"\n', b'second,"2",keep\r',
+            b'negative,-3,keep\n', b'invalid,"bad,\nvalue",keep\n', b'missing')
+    raw = b"\xef\xbb\xbfid,value,status\r\n" + b"".join(rows)
+    path.write_bytes(raw)
+    index = CsvSortIndex(core.EditableDocument(path), b",", CsvSortQuery(1, descending, integers))
+    scratch = index._path.parent
+    try:
+        with pytest.raises(InterruptedError):
+            index.advance(lambda: True)
+        index.advance(lambda: False)
+        assert index.complete and index.count == len(expected)
+        assert index.offsets(0, len(expected)) == tuple(raw.index(row) for row in expected)
+        assert list(scratch.iterdir()) == [index._path]
+    finally:
+        index.close()
+    assert not scratch.exists()
+
+
+def test_native_sort_publishes_ordered_prefix_while_merging(tmp_path):
+    core = pytest.importorskip("gavi_core")
+    if not hasattr(core, "CsvColumnSorter"):
+        pytest.skip("native CSV sort extension not built")
+    path = tmp_path / "runs.csv"
+    header, width = b"value\n", 5
+    pairs = 330_000
+    path.write_bytes(header + b"0002\n0001\n" * pairs)
+    index = CsvSortIndex(core.EditableDocument(path), b",", CsvSortQuery(0, False, True))
+    try:
+        while index.scanned < index.size:
+            index.advance(lambda: False)
+        assert not index.complete and index.count == 0
+        assert len(list(index._path.parent.glob("run-*.bin"))) > 1
+        index.advance(lambda: False)
+        assert index.offsets(0, 2) == (len(header) + width, len(header) + 3 * width)
+        assert 2 <= index.count < pairs * 2
+        while not index.complete:
+            index.advance(lambda: False)
+        assert index.count == pairs * 2
+        assert index.offsets(pairs - 1, 2) == (len(header) + (pairs * 2 - 1) * width, len(header))
+        assert list(index._path.parent.iterdir()) == [index._path]
+    finally:
+        index.close()
 
 
 @pytest.mark.parametrize("chunk", [1, 2, 3, 7, 64])

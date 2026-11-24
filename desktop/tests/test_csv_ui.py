@@ -1,6 +1,7 @@
 import os
 import sys
 import time
+from threading import Event
 from unittest.mock import patch
 
 import pytest
@@ -14,7 +15,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLineEdit, QMessageBox
+from PySide6.QtWidgets import QApplication, QInputDialog, QLineEdit, QMenu, QMessageBox
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -23,6 +24,8 @@ if not hasattr(core, "EditableDocument"):
     pytest.skip("editable native extension not built", allow_module_level=True)
 
 from gavi_desktop.app import EditorWindow
+from gavi_desktop.csv_filter import CsvFilterIndex
+from gavi_desktop.csv_table import FILTER_PAGE_ROWS
 
 
 def wait_for(app, condition):
@@ -50,6 +53,149 @@ def close(window):
         pane.pool.shutdown(wait=True)
         if pane.edit_controller is not None:
             pane.edit_controller.wait()
+
+
+def test_rust_column_filter_pages_edit_original_rows_and_clear(tmp_path, monkeypatch):
+    if not hasattr(core, "CsvColumnScanner"):
+        pytest.skip("native CSV filter extension not built")
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail(f"unexpected warning: {args}"))
+    path = tmp_path / "filter.csv"
+    original = b"id,status\r\n" + b"".join(
+        f'{i},{"other" if i % 2 == 0 else "match"}\n'.encode() for i in range(2 * (FILTER_PAGE_ROWS + 2))
+    )
+    path.write_bytes(original)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        pane.start_csv(b",")
+        wait_for(app, lambda: pane.csv_model is not None and pane.csv_model.columnCount() == 2)
+        model = pane.csv_model
+        header = pane.csv_view.horizontalHeader()
+        pane.csv_view.setColumnWidth(0, 150)
+
+        def choose(label):
+            header.customContextMenuRequested.emit(QPoint(header.sectionViewportPosition(1) + 3, header.height() // 2))
+            menu = next(menu for menu in pane.csv_view.findChildren(QMenu) if menu.isVisible())
+            action = next(action for action in menu.actions() if action.text() == label)
+            assert action.isEnabled()
+            action.trigger()
+            menu.close()
+
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("match", True))
+        choose("이 열에서 정확히 일치…")
+        wait_for(app, lambda: model.filter_progress is not None and model.complete)
+        assert model.filter_progress.count == FILTER_PAGE_ROWS + 2
+        assert model.rowCount() == FILTER_PAGE_ROWS
+        assert pane.csv_view.columnWidth(0) == 150
+        wait_for(app, lambda: model.data(model.index(0, 0)) == "1")
+
+        choose("다음 필터 결과 페이지")
+        target = 2 * FILTER_PAGE_ROWS + 1
+        assert model.rowCount() == 2
+        assert model.headerData(0, Qt.Orientation.Vertical) == FILTER_PAGE_ROWS + 1
+        wait_for(app, lambda: model.data(model.index(0, 0)) == str(target))
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("1", True))
+        choose("필터 결과 페이지로 이동…")
+        assert model.filter_start == 0
+        choose("다음 필터 결과 페이지")
+        wait_for(app, lambda: model.data(model.index(0, 0)) == str(target))
+        assert model.setData(model.index(0, 1), "other")
+        wait_for(app, lambda: model.filter_progress is not None and model.complete and
+                 model.filter_progress.count == FILTER_PAGE_ROWS + 1)
+        assert model.filter_start == 0
+        document = pane.edit_controller.document()
+        assert document.read(0, document.size) == original.replace(
+            f"\n{target},match\n".encode(), f"\n{target},other\n".encode(), 1
+        )
+        assert path.read_bytes() == original
+
+        choose("열 필터 해제")
+        wait_for(app, lambda: model.filter_query is None and model.data(model.index(0, 0)) == "0")
+        assert pane.csv_view.columnWidth(0) == 150
+
+        entered = Event()
+        active_index = []
+
+        def wait_for_cancel(index, cancelled):
+            active_index.append(index)
+            entered.set()
+            deadline = time.monotonic() + 5
+            while not cancelled() and time.monotonic() < deadline:
+                time.sleep(0.001)
+            if not cancelled():
+                raise TimeoutError("clearing the filter did not cancel the scan")
+            raise InterruptedError()
+
+        monkeypatch.setattr(CsvFilterIndex, "advance", wait_for_cancel)
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("match", True))
+        choose("이 열에서 정확히 일치…")
+        wait_for(app, entered.is_set)
+        choose("열 필터 해제")
+        wait_for(app, lambda: active_index[0]._file.closed and model.data(model.index(0, 0)) == "0")
+        assert model.filter_progress is None
+    finally:
+        close(window)
+
+
+def test_header_sort_combines_with_filter_and_edits_original_record(tmp_path, monkeypatch):
+    if not hasattr(core, "CsvColumnSorter"):
+        pytest.skip("native CSV sort extension not built")
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: pytest.fail(f"unexpected warning: {args}"))
+    path = tmp_path / "order.csv"
+    original = b"id,value,status\na,10,keep\nb,11,skip\nc,2,keep\nd,0,skip\n"
+    path.write_bytes(original)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        pane.start_csv(b",")
+        wait_for(app, lambda: pane.csv_model is not None and pane.csv_model.rowCount() == 4)
+        model = pane.csv_model
+        header = pane.csv_view.horizontalHeader()
+
+        def choose(column, label, submenu=None):
+            header.customContextMenuRequested.emit(QPoint(header.sectionViewportPosition(column) + 3, 6))
+            menu = next(menu for menu in pane.csv_view.findChildren(QMenu) if menu.isVisible())
+            actions = menu.actions()
+            if submenu is not None:
+                actions = next(action.menu() for action in actions if action.text() == submenu).actions()
+            action = next(action for action in actions if action.text() == label)
+            assert action.isEnabled()
+            action.trigger()
+            menu.close()
+
+        def values():
+            return [model.data(model.index(row, 0)) for row in range(model.rowCount())]
+
+        choose(1, "정수 오름차순", submenu="이 열 정렬")
+        wait_for(app, lambda: model.complete and values() == ["d", "c", "a", "b"])
+        monkeypatch.setattr(QInputDialog, "getText", lambda *_: ("keep", True))
+        choose(2, "이 열에서 정확히 일치…")
+        wait_for(app, lambda: model.complete and values() == ["c", "a"])
+
+        assert model.setData(model.index(0, 1), "20")
+        wait_for(app, lambda: model.complete and values() == ["a", "c"])
+        document = pane.edit_controller.document()
+        assert document.read(0, document.size) == original.replace(b"c,2,keep", b"c,20,keep")
+        assert path.read_bytes() == original
+
+        choose(1, "정수 내림차순", submenu="이 열 정렬")
+        wait_for(app, lambda: model.complete and values() == ["c", "a"])
+        choose(1, "열 정렬 해제")
+        wait_for(app, lambda: model.sort_query is None and model.complete and values() == ["a", "c"])
+        assert model.filter_query is not None
+    finally:
+        close(window)
 
 
 def test_csv_table_edits_shared_document_and_undo(tmp_path, monkeypatch):
