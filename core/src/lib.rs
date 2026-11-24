@@ -12,6 +12,7 @@ use std::time::SystemTime;
 pub mod edit_document;
 mod file_identity;
 pub mod piece_tree;
+pub mod syntax;
 
 const MAX_READ: usize = 1024 * 1024;
 const INDEX_CHUNK: usize = 64 * 1024;
@@ -38,6 +39,7 @@ struct IndexState {
     checkpoints: Vec<(u64, u64)>, // zero-based line number and byte offset
     scanned: u64,
     lines: u64,
+    newline_kinds: NewlineKinds,
     running: bool,
     complete: bool,
     cancelled: bool,
@@ -49,6 +51,7 @@ impl Default for IndexState {
             checkpoints: vec![(0, 0)],
             scanned: 0,
             lines: 1,
+            newline_kinds: NewlineKinds::default(),
             running: false,
             complete: false,
             cancelled: false,
@@ -98,33 +101,117 @@ impl Reader {
     }
 }
 
-// Calls emit once per logical newline, including CRLF spanning chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NewlineKind {
+    Lf,
+    Cr,
+    CrLf,
+}
+impl NewlineKind {
+    const ORDER: [Self; 3] = [Self::Lf, Self::Cr, Self::CrLf];
+    fn name(self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Cr => "CR",
+            Self::CrLf => "CRLF",
+        }
+    }
+    fn bit(self) -> u8 {
+        1 << self as u8
+    }
+}
+
+/// Newline kinds seen so far, kept as bits so a pass allocates nothing per line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NewlineKinds(u8);
+impl NewlineKinds {
+    fn insert(&mut self, kind: NewlineKind) {
+        self.0 |= kind.bit();
+    }
+    fn contains(self, kind: NewlineKind) -> bool {
+        self.0 & kind.bit() != 0
+    }
+    /// Names in the fixed order LF, CR, CRLF, independent of discovery order.
+    fn names(self) -> Vec<&'static str> {
+        NewlineKind::ORDER
+            .into_iter()
+            .filter(|&kind| self.contains(kind))
+            .map(NewlineKind::name)
+            .collect()
+    }
+}
+
+// Calls emit once per logical newline, including CRLF spanning chunks. A CR
+// ending a chunk stays pending until the next byte or `finish` decides
+// whether it is CR or CRLF, so its kind is never reported early.
 #[derive(Default)]
 struct Newlines {
     pending_cr: Option<u64>,
 }
 impl Newlines {
     fn feed(&mut self, bytes: &[u8], start: u64, mut emit: impl FnMut(u64)) {
+        self.feed_kinds(bytes, start, |end, _| emit(end));
+    }
+    fn feed_kinds(&mut self, bytes: &[u8], start: u64, mut emit: impl FnMut(u64, NewlineKind)) {
         for (i, &byte) in bytes.iter().enumerate() {
             let pos = start + i as u64;
             if let Some(cr) = self.pending_cr.take() {
                 if byte == b'\n' {
-                    emit(pos + 1);
+                    emit(pos + 1, NewlineKind::CrLf);
                     continue;
                 }
-                emit(cr + 1);
+                emit(cr + 1, NewlineKind::Cr);
             }
             match byte {
                 b'\r' => self.pending_cr = Some(pos),
-                b'\n' => emit(pos + 1),
+                b'\n' => emit(pos + 1, NewlineKind::Lf),
                 _ => {}
             }
         }
     }
     fn finish(&mut self, mut emit: impl FnMut(u64)) {
+        self.finish_kinds(|end, _| emit(end));
+    }
+    fn finish_kinds(&mut self, mut emit: impl FnMut(u64, NewlineKind)) {
         if let Some(cr) = self.pending_cr.take() {
-            emit(cr + 1);
+            emit(cr + 1, NewlineKind::Cr);
         }
+    }
+}
+
+/// Line count, sparse checkpoints and newline kinds gathered in one pass.
+struct LineTally {
+    lines: u64,
+    next_checkpoint: u64,
+    kinds: NewlineKinds,
+}
+impl Default for LineTally {
+    fn default() -> Self {
+        Self {
+            lines: 1,
+            next_checkpoint: INDEX_STRIDE,
+            kinds: NewlineKinds::default(),
+        }
+    }
+}
+impl LineTally {
+    /// Counts a newline ending at `offset` and returns a checkpoint when the
+    /// line starting there has a zero-based number that is a multiple of
+    /// `INDEX_STRIDE`. A running target replaces the `%` test without needing
+    /// `u64::is_multiple_of`, which only exists since Rust 1.87.
+    fn record(&mut self, offset: u64, kind: NewlineKind) -> Option<(u64, u64)> {
+        self.kinds.insert(kind);
+        let line = self.lines;
+        self.lines += 1;
+        if line != self.next_checkpoint {
+            return None;
+        }
+        self.next_checkpoint += INDEX_STRIDE;
+        Some((line, offset))
+    }
+    fn publish(&self, state: &mut IndexState) {
+        state.lines = self.lines;
+        state.newline_kinds = self.kinds;
     }
 }
 
@@ -143,8 +230,8 @@ fn run_index(reader: Arc<Reader>) -> io::Result<()> {
         return Err(io::Error::other("file changed during indexing"));
     }
     let mut scanner = Newlines::default();
+    let mut tally = LineTally::default();
     let mut pos = 0u64;
-    let mut lines = 1u64;
     let mut bytes = vec![0; INDEX_CHUNK];
     while pos < reader.fingerprint.size {
         if reader.cancel.load(Ordering::Relaxed) {
@@ -159,11 +246,8 @@ fn run_index(reader: Arc<Reader>) -> io::Result<()> {
             }
         })?;
         let mut checkpoints = Vec::new();
-        scanner.feed(&bytes[..count], pos, |offset| {
-            lines += 1;
-            if (lines - 1) % INDEX_STRIDE == 0 {
-                checkpoints.push((lines - 1, offset));
-            }
+        scanner.feed_kinds(&bytes[..count], pos, |offset, kind| {
+            checkpoints.extend(tally.record(offset, kind));
         });
         pos += count as u64;
         let mut state = reader
@@ -172,18 +256,13 @@ fn run_index(reader: Arc<Reader>) -> io::Result<()> {
             .map_err(|_| io::Error::other("index lock poisoned"))?;
         state.checkpoints.extend(checkpoints);
         state.scanned = pos;
-        state.lines = lines;
+        tally.publish(&mut state);
     }
     if reader.cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
     let mut last = None;
-    scanner.finish(|offset| {
-        lines += 1;
-        if (lines - 1) % INDEX_STRIDE == 0 {
-            last = Some((lines - 1, offset));
-        }
-    });
+    scanner.finish_kinds(|offset, kind| last = tally.record(offset, kind));
     if !reader.fingerprint.matches(&file.metadata()?) || !reader.unchanged()? {
         return Err(io::Error::other("file changed during indexing"));
     }
@@ -191,12 +270,28 @@ fn run_index(reader: Arc<Reader>) -> io::Result<()> {
         .index
         .lock()
         .map_err(|_| io::Error::other("index lock poisoned"))?;
-    if let Some(point) = last {
-        state.checkpoints.push(point);
-    }
-    state.lines = lines;
+    state.checkpoints.extend(last);
+    tally.publish(&mut state);
     state.complete = true;
     Ok(())
+}
+
+/// Little-endian u32 starts and ends and u8 kinds for Python's array('I').
+fn spans_to_bytes<'py>(
+    py: Python<'py>,
+    spans: &syntax::Spans,
+) -> (
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+) {
+    let starts: Vec<u8> = spans.starts.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let ends: Vec<u8> = spans.ends.iter().flat_map(|v| v.to_le_bytes()).collect();
+    (
+        PyBytes::new_bound(py, &starts),
+        PyBytes::new_bound(py, &ends),
+        PyBytes::new_bound(py, &spans.kinds),
+    )
 }
 
 #[pyclass]
@@ -258,6 +353,74 @@ impl FileReader {
     fn check_unchanged(&self, py: Python<'_>) -> PyResult<bool> {
         Ok(py.allow_threads(|| self.inner.unchanged())?)
     }
+    /// Colour the whole file when it is at most `limit` bytes of valid UTF-8.
+    /// Returns little-endian u32 start and end byte offsets and u8 kinds, or
+    /// None when the text is not UTF-8 or `control` cancelled the pass.
+    #[pyo3(signature = (language, limit, control=None))]
+    #[allow(clippy::type_complexity)]
+    fn highlight<'py>(
+        &self,
+        py: Python<'py>,
+        language: &str,
+        limit: u64,
+        control: Option<PyRef<'_, SaveControl>>,
+    ) -> PyResult<
+        Option<(
+            Bound<'py, PyBytes>,
+            Bound<'py, PyBytes>,
+            Bound<'py, PyBytes>,
+        )>,
+    > {
+        let language = syntax::Language::from_name(language)
+            .ok_or_else(|| PyValueError::new_err("unsupported highlight language"))?;
+        let size = self.inner.fingerprint.size;
+        if size > limit || size > u32::MAX as u64 {
+            return Err(PyValueError::new_err("file exceeds the highlighting limit"));
+        }
+        let state = control.map(|control| Arc::clone(&control.state));
+        let reader = Arc::clone(&self.inner);
+        let result = py.allow_threads(move || -> PyResult<Option<syntax::Spans>> {
+            let cancelled = || {
+                state
+                    .as_ref()
+                    .is_some_and(|state| state.cancelled.load(Ordering::Relaxed))
+            };
+            if !reader.unchanged()? {
+                return Err(PyOSError::new_err("file changed during highlighting"));
+            }
+            let mut text = Vec::with_capacity(size as usize);
+            while (text.len() as u64) < size {
+                if cancelled() {
+                    return Ok(None);
+                }
+                let count = (size - text.len() as u64).min(MAX_READ as u64) as usize;
+                let bytes = reader.read_at(text.len() as u64, count)?;
+                if bytes.is_empty() {
+                    return Err(PyOSError::new_err("file changed during highlighting"));
+                }
+                text.extend_from_slice(&bytes);
+            }
+            if !reader.unchanged()? {
+                return Err(PyOSError::new_err("file changed during highlighting"));
+            }
+            if std::str::from_utf8(&text).is_err() {
+                return Ok(None);
+            }
+            if let Some(state) = &state {
+                state.total.store(size, Ordering::Relaxed);
+            }
+            let progress = |position: usize| {
+                if let Some(state) = &state {
+                    state.done.store(position as u64, Ordering::Relaxed);
+                    state.cancelled.load(Ordering::Relaxed)
+                } else {
+                    false
+                }
+            };
+            Ok(syntax::highlight(&text, language, &progress).ok())
+        })?;
+        Ok(result.map(|spans| spans_to_bytes(py, &spans)))
+    }
     fn start_indexing(&self) -> PyResult<bool> {
         let mut state = self
             .inner
@@ -305,6 +468,8 @@ impl FileReader {
         result.set_item("complete", state.complete)?;
         result.set_item("cancelled", state.cancelled)?;
         result.set_item("error", &state.error)?;
+        // Kinds resolved so far; final only once `complete` is true.
+        result.set_item("newline_kinds", state.newline_kinds.names())?;
         Ok(result)
     }
 
@@ -531,6 +696,74 @@ impl EditableDocument {
             Ok((document.revision(), bytes))
         })?;
         Ok((revision, PyBytes::new_bound(py, &bytes)))
+    }
+
+    /// Colour the current revision when it is at most `limit` bytes of valid
+    /// UTF-8. The text is copied under the document lock and analysed after
+    /// releasing it, so edits wait only for the copy. Returns the revision
+    /// with the spans (see `FileReader.highlight`), or None when the text is
+    /// not UTF-8 or `control` cancelled the pass.
+    #[pyo3(signature = (language, limit, control=None))]
+    #[allow(clippy::type_complexity)]
+    fn highlight<'py>(
+        &self,
+        py: Python<'py>,
+        language: &str,
+        limit: u64,
+        control: Option<PyRef<'_, SaveControl>>,
+    ) -> PyResult<
+        Option<(
+            u64,
+            Bound<'py, PyBytes>,
+            Bound<'py, PyBytes>,
+            Bound<'py, PyBytes>,
+        )>,
+    > {
+        let language = syntax::Language::from_name(language)
+            .ok_or_else(|| PyValueError::new_err("unsupported highlight language"))?;
+        let state = control.map(|control| Arc::clone(&control.state));
+        let result = py.allow_threads(|| -> PyResult<Option<(u64, syntax::Spans)>> {
+            let (revision, text) = {
+                let mut document = self
+                    .inner
+                    .lock()
+                    .map_err(|_| PyOSError::new_err("document lock poisoned"))?;
+                let size = document.len();
+                if size > limit || size > u32::MAX as u64 {
+                    return Err(PyValueError::new_err(
+                        "document exceeds the highlighting limit",
+                    ));
+                }
+                let mut text = Vec::with_capacity(size as usize);
+                while (text.len() as u64) < size {
+                    let count = (size - text.len() as u64).min(MAX_READ as u64) as usize;
+                    let bytes = document.read(text.len() as u64, count)?;
+                    if bytes.is_empty() {
+                        return Err(PyOSError::new_err("document read truncated"));
+                    }
+                    text.extend_from_slice(&bytes);
+                }
+                (document.revision(), text)
+            };
+            if std::str::from_utf8(&text).is_err() {
+                return Ok(None);
+            }
+            let progress = |position: usize| {
+                if let Some(state) = &state {
+                    state.done.store(position as u64, Ordering::Relaxed);
+                    state.cancelled.load(Ordering::Relaxed)
+                } else {
+                    false
+                }
+            };
+            Ok(syntax::highlight(&text, language, &progress)
+                .ok()
+                .map(|spans| (revision, spans)))
+        })?;
+        Ok(result.map(|(revision, spans)| {
+            let (starts, ends, kinds) = spans_to_bytes(py, &spans);
+            (revision, starts, ends, kinds)
+        }))
     }
 
     fn replace(
@@ -855,6 +1088,196 @@ mod tests {
         assert!(reader.read_at(0, 10).unwrap().is_empty());
         File::create(&path).unwrap().write_all(b"changed").unwrap();
         assert!(run_index(Arc::clone(&reader)).is_err());
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn temp_file(tag: &str, content: &[u8]) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "gavi-core-{tag}-{}-{}.txt",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn temp_reader(tag: &str, content: &[u8]) -> (PathBuf, Arc<Reader>) {
+        let path = temp_file(tag, content);
+        let file = File::open(&path).unwrap();
+        let fingerprint = Fingerprint::from_metadata(&file.metadata().unwrap());
+        let reader = Arc::new(Reader {
+            path: path.clone(),
+            file: Mutex::new(file),
+            fingerprint,
+            index: Mutex::new(IndexState::default()),
+            cancel: AtomicBool::new(false),
+        });
+        (path, reader)
+    }
+
+    #[test]
+    fn newline_kinds_wait_for_pending_chunk_end_cr() {
+        // Mirrors run_index: feed one chunk, then publish what is resolved.
+        let mut scanner = Newlines::default();
+        let mut tally = LineTally::default();
+        let mut state = IndexState::default();
+        let mut feed = |bytes: &[u8], start: u64, state: &mut IndexState| {
+            scanner.feed_kinds(bytes, start, |offset, kind| {
+                tally.record(offset, kind);
+            });
+            tally.publish(state);
+        };
+        feed(b"a\r", 0, &mut state);
+        assert_eq!(state.lines, 1);
+        assert!(state.newline_kinds.names().is_empty());
+        feed(b"\nb\r", 2, &mut state);
+        assert_eq!(state.lines, 2);
+        assert_eq!(state.newline_kinds.names(), ["CRLF"]);
+        feed(b"c\r", 5, &mut state);
+        assert_eq!(state.lines, 3);
+        assert_eq!(state.newline_kinds.names(), ["CR", "CRLF"]);
+        feed(b"\n", 7, &mut state);
+        assert_eq!(state.lines, 4);
+        assert_eq!(state.newline_kinds.names(), ["CR", "CRLF"]);
+        feed(b"\r", 8, &mut state);
+        assert_eq!(state.lines, 4);
+        scanner.finish_kinds(|offset, kind| {
+            tally.record(offset, kind);
+        });
+        tally.publish(&mut state);
+        assert_eq!(state.lines, 5);
+        assert_eq!(state.newline_kinds.names(), ["CR", "CRLF"]);
+    }
+
+    #[test]
+    fn stride_checkpoints_keep_positions_without_modulo() {
+        // Line n of a run of LFs starts at byte n.
+        let total = 3 * INDEX_STRIDE as usize + 5;
+        let bytes = vec![b'\n'; total];
+        let mut scanner = Newlines::default();
+        let mut tally = LineTally::default();
+        let mut checkpoints = Vec::new();
+        for (i, chunk) in bytes.chunks(333).enumerate() {
+            scanner.feed_kinds(chunk, (i * 333) as u64, |offset, kind| {
+                checkpoints.extend(tally.record(offset, kind));
+            });
+        }
+        scanner.finish_kinds(|offset, kind| checkpoints.extend(tally.record(offset, kind)));
+        let expected: Vec<_> = (1..=3)
+            .map(|k| (k * INDEX_STRIDE, k * INDEX_STRIDE))
+            .collect();
+        assert_eq!(checkpoints, expected);
+        assert_eq!(tally.lines, total as u64 + 1);
+        assert_eq!(tally.kinds.names(), ["LF"]);
+    }
+
+    #[test]
+    fn indexing_reports_observed_newline_kinds() {
+        let filler = vec![b'x'; INDEX_CHUNK - 1];
+        let after_filler = |tail: &[u8]| [filler.as_slice(), tail].concat();
+        let cases: Vec<(&str, Vec<u8>, u64, Vec<&str>)> = vec![
+            ("empty", Vec::new(), 1, vec![]),
+            ("plain", b"hello".to_vec(), 1, vec![]),
+            ("lone-cr-end", b"a\nb\r".to_vec(), 3, vec!["LF", "CR"]),
+            (
+                "mixed",
+                b"a\r\nb\nc\rd".to_vec(),
+                4,
+                vec!["LF", "CR", "CRLF"],
+            ),
+            ("crlf-boundary", after_filler(b"\r\ny\r\n"), 3, vec!["CRLF"]),
+            ("cr-boundary", after_filler(b"\ry"), 2, vec!["CR"]),
+            ("cr-chunk-end", after_filler(b"\r"), 2, vec!["CR"]),
+        ];
+        for (tag, content, lines, kinds) in cases {
+            let (path, reader) = temp_reader(tag, &content);
+            run_index(Arc::clone(&reader)).unwrap();
+            {
+                let state = reader.index.lock().unwrap();
+                assert!(state.complete, "{tag}");
+                assert_eq!(state.scanned, content.len() as u64, "{tag}");
+                assert_eq!(state.lines, lines, "{tag}");
+                assert_eq!(state.newline_kinds.names(), kinds, "{tag}");
+            }
+            drop(reader);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn indexing_keeps_final_cr_checkpoint_and_resets_kinds() {
+        let mut content = vec![b'\n'; INDEX_STRIDE as usize - 1];
+        content.push(b'\r');
+        let (path, reader) = temp_reader("stride-cr", &content);
+        run_index(Arc::clone(&reader)).unwrap();
+        {
+            let state = reader.index.lock().unwrap();
+            assert_eq!(state.lines, INDEX_STRIDE + 1);
+            assert_eq!(state.checkpoints, [(0, 0), (INDEX_STRIDE, INDEX_STRIDE)]);
+            assert_eq!(state.newline_kinds.names(), ["LF", "CR"]);
+        }
+        // start_indexing resets the state; a pass cancelled at once adds nothing.
+        *reader.index.lock().unwrap() = IndexState::default();
+        reader.cancel.store(true, Ordering::Relaxed);
+        run_index(Arc::clone(&reader)).unwrap();
+        {
+            let state = reader.index.lock().unwrap();
+            assert!(!state.complete);
+            assert_eq!(state.lines, 1);
+            assert_eq!(state.checkpoints, [(0, 0)]);
+            assert!(state.newline_kinds.names().is_empty());
+        }
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn index_status_lists_newline_kinds_with_existing_keys() {
+        use std::time::{Duration, Instant};
+
+        pyo3::prepare_freethreaded_python();
+        let path = temp_file("status", b"a\r\nb\nc");
+        let reader = FileReader::new(path.clone()).unwrap();
+        let status = |reader: &FileReader| -> (Vec<String>, bool, u64, Vec<String>) {
+            Python::with_gil(|py| {
+                let dict = reader.index_status(py).unwrap();
+                let item = |key: &str| dict.get_item(key).unwrap().unwrap();
+                (
+                    dict.keys().extract().unwrap(),
+                    item("complete").extract().unwrap(),
+                    item("lines").extract().unwrap(),
+                    item("newline_kinds").extract().unwrap(),
+                )
+            })
+        };
+        let keys = [
+            "scanned_bytes",
+            "lines",
+            "running",
+            "complete",
+            "cancelled",
+            "error",
+            "newline_kinds",
+        ];
+        let (initial_keys, complete, lines, kinds) = status(&reader);
+        assert_eq!(initial_keys, keys);
+        assert!(!complete);
+        assert_eq!(lines, 1);
+        assert!(kinds.is_empty());
+        assert!(reader.start_indexing().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while reader.inner.index.lock().unwrap().running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (final_keys, complete, lines, kinds) = status(&reader);
+        assert_eq!(final_keys, keys);
+        assert!(complete);
+        assert_eq!(lines, 3);
+        assert_eq!(kinds, ["LF", "CRLF"]);
         drop(reader);
         std::fs::remove_file(path).unwrap();
     }
