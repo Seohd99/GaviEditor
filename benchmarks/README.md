@@ -75,4 +75,12 @@ Windows에서 `python benchmarks/encoded_sparse_windows.py --size-mib 1024`는 1
 
 `python benchmarks/csv_allocated_windows.py --size-mib 1024`는 실제 할당된 따옴표·복수 줄 CSV의 첫 셀을 표에서 수정해 저장하고 결과 전체 SHA-256을 대조한다. 크기는 명시해야 하고 원본과 임시 저장을 위한 디스크 공간이 필요하다. 저장 중 UI 타이머 간격을 기록하며 `--trace-stalls`는 진단용 스레드 스택을 출력한다. 반복 합성 데이터이므로 일반 CSV와 물리 입력 지연을 대표하지 않는다.
 
+`python benchmarks/csv_filter_windows.py --size-mib 1024`는 실제 할당 CSV를 열고 상태 열을 offscreen 표 보기에서 정확히 일치 조건으로 필터링한다. `3072`, `5120`으로 각각 3 GiB, 5 GiB를 측정한다. 최적화 빌드한 Rust 확장을 사용하며 첫 결과가 인덱스에 들어온 시간과 첫 셀 로딩 시간, 전체 필터 시간, 프로세스 최대 working set, 결과 위치 파일 크기를 기록한다. 헤더와 따옴표 안의 쉼표·줄바꿈이 포함된 합성 파일에서 결과 행 수와 끝쪽 원본 위치를 대조한다. 원본과 인덱스는 임시 디스크에 생성한다.
+
 `python benchmarks/long_line_sparse_windows.py`는 Windows에서 줄바꿈이 없는 논리 크기 1 GiB sparse 파일을 열고 편집 모드의 끝 이동과 끝부분 입력을 확인한다. 저장은 하지 않으며 대부분이 sparse NUL인 합성 파일과 offscreen 측정은 실제 대용량 텍스트나 물리 입력 성능을 대표하지 않는다.
+
+`python benchmarks/font_zoom_sparse_windows.py`는 Windows에서 논리 크기 1 GiB sparse 파일을 읽기 화면으로 열고, 처음·중간의 긴 NUL 줄·끝에서 Ctrl+휠 합성 입력으로 글꼴을 6단계 키웠다가 줄인다. 단계마다 첫 표시 오프셋과 첫 줄이 유지되는지, 다시 읽은 줄 수가 화면 높이와 맞는지 확인하고 파일 재열기와 인덱스 재시작이 없음을 검사한다. 글꼴 변경부터 다시 읽은 페이지 표시까지의 시간을 기록하며, 이는 화면 표시 지연이 아니다. 설정은 임시 폴더를 사용하고 sparse 파일은 측정 후 삭제한다.
+
+`python benchmarks/syntax_preview_cost.py`는 아직 제공하지 않는 구문 강조와 Markdown 미리보기의 후보 방식을 크기별로 비교한다. 합성 JS·HTML·Markdown 파일을 임시 폴더에 만들고, 경우마다 별도 프로세스에서 Pygments 전체 분석, `QPlainTextEdit` 전체 로드(선택적으로 Python 정규식 `QSyntaxHighlighter`), `QTextBrowser`의 `setMarkdown` 배치, 화면 영역의 단색 `QStaticText`와 색 `QTextLayout` paint를 측정해 JSON으로 출력한다. 기본 크기는 `--sizes 0.25,1,4,16`(MiB), 반복은 `--repeat 3`이며 16 MiB Markdown 미리보기는 약 1.5 GiB working set을 사용한다. `--cases`로 측정 항목을 고른다. `full_spans`는 파일 전체의 줄별 색 구간 배열 생성을, `process_spans`는 같은 작업을 spawn한 프로세스에서 실행해 받아오기까지를 측정한다. `scroll_bg`는 `scroll_latency.py`의 읽기 화면 휠 스크롤을 백그라운드 분석 없음·같은 프로세스 스레드·별도 프로세스(`--scroll-modes`) 조건에서 비교하며 `--native-path`를 함께 지정한다. 설정은 임시 폴더를 사용한다.
+
+`scroll_latency.py --syntax-js`는 같은 크기의 JavaScript 파일(`input.js`)을 열고, 네이티브 구문 강조가 끝난 뒤 스크롤을 측정한다. `--edit`과 함께 쓰면 편집 화면의 색이 현재 revision에 맞춰진 뒤 측정한다. 새 네이티브 모듈이 필요하므로 `--native-path .venv/Lib/site-packages/gavi_core/gavi_core.pyd`처럼 강조 기능이 있는 모듈을 지정한다. 결과의 `workload.syntax_js_spans`는 색 구간 수다.

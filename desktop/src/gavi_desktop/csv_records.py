@@ -9,6 +9,10 @@ from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 
+from .csv_filter import CsvFilterIndex
+from .csv_sort import CsvSortIndex
+from .i18n import tr
+
 CHUNK = 64 * 1024
 MAX_RECORD = 1024 * 1024
 MAX_FIELDS = 4096
@@ -182,18 +186,18 @@ def read_cell_page(reader, start, end, cursor, revision, page_size=CHUNK):
 
     def check():
         if not reader.check_unchanged() or reader.revision != revision:
-            raise OSError("문서가 변경되어 셀을 다시 열어야 합니다.")
+            raise OSError(tr("문서가 변경되어 셀을 다시 열어야 합니다."))
 
     def read(offset, length):
         data = reader.read(offset, length)
         if len(data) != length:
-            raise OSError("셀 읽기가 중단되었습니다.")
+            raise OSError(tr("셀 읽기가 중단되었습니다."))
         return data
 
     check()
     quoted = start < end and read(start, 1) == b'"'
     if quoted and (end - start < 2 or read(end - 1, 1) != b'"'):
-        raise CsvFormatError("셀의 따옴표가 올바르지 않습니다.")
+        raise CsvFormatError(tr("셀의 따옴표가 올바르지 않습니다."))
     first, last = (start + 1, end - 1) if quoted else (start, end)
     offset = first if cursor is None else cursor
     if not first <= offset <= last:
@@ -211,7 +215,7 @@ def read_cell_page(reader, start, end, cursor, revision, page_size=CHUNK):
     consumed -= len(decoder.getstate()[0])
     next_cursor = offset + consumed
     if next_cursor == offset and offset < last:
-        raise OSError("셀 페이지가 진행되지 않았습니다.")
+        raise OSError(tr("셀 페이지가 진행되지 않았습니다."))
     check()
     return text, next_cursor, next_cursor == last
 
@@ -269,7 +273,7 @@ def detect_separator(reader, limit=64 * 1024):
                 scores.append(((count / len(widths), width), separator))
     scores.sort(reverse=True)
     if not scores or (len(scores) > 1 and scores[0][0] == scores[1][0]):
-        raise CsvFormatError("구분자를 결정할 수 없습니다. CSV 또는 TSV를 선택하세요.")
+        raise CsvFormatError(tr("구분자를 결정할 수 없습니다. CSV 또는 TSV를 선택하세요."))
     return scores[0][1]
 
 
@@ -302,6 +306,14 @@ class SparseRecordIndex:
             raise ValueError("record has not been indexed")
         return self.points[bisect_right(self.points, (number, 2**64)) - 1]
 
+    def truncate(self, number):
+        if number < 0:
+            raise ValueError("invalid record number")
+        keep = bisect_right(self.points, (number, 2**64))
+        self.points = self.points[:max(1, keep)]
+        self.records, self.scanned_bytes = self.points[-1]
+        self.complete = False
+
 
 @dataclass(frozen=True)
 class CsvPage:
@@ -312,20 +324,48 @@ class CsvPage:
     revision: int
 
 
+@dataclass(frozen=True)
+class CsvFilterProgress:
+    header: tuple[str, ...]
+    revision: int
+    count: int
+    scanned: int
+    size: int
+    complete: bool
+
+
+def _header(record):
+    return tuple(field.value + (tr("… [앞부분만 표시]") if field.truncated else "")
+                 for field in record.fields)
+
+
 class CsvPageStore:
     """Worker-owned lazy pages over an EditingSession; first record is header."""
 
-    def __init__(self, session, separator=b","):
+    def __init__(self, session, separator=b",", query=None, sort=None):
         _Parser(separator, 0, 0)  # validate before starting work
         self.session = session
         self.separator = separator
         self._revision = session.document.revision
         self.index = SparseRecordIndex()
         self.header = ()
+        self.query = query
+        self.sort = sort
+        self.row_index = None
+
+    @property
+    def indexed(self):
+        return self.query is not None or self.sort is not None
+
+    def close(self):
+        if self.row_index is not None:
+            index, self.row_index = self.row_index, None
+            index.close()
 
     def _refresh(self):
         revision = self.session.document.revision
         if revision != self._revision:
+            self.close()
             self.index = SparseRecordIndex()
             self.header = ()
             self._revision = revision
@@ -334,6 +374,8 @@ class CsvPageStore:
         if start < 0 or not 1 <= count <= MAX_PAGE_ROWS:
             raise ValueError("invalid page range")
         self._refresh()
+        if self.indexed:
+            return self._indexed_page(start, count, cancelled)
         record_number = start + 1
         checkpoint = self.index.checkpoint(min(record_number, self.index.records))
         rows = []
@@ -343,8 +385,7 @@ class CsvPageStore:
                                 number=checkpoint[0], offset=checkpoint[1], cancelled=cancelled)
         for record in iterator:
             if record.number == 0:
-                self.header = tuple(field.value + ("… [앞부분만 표시]" if field.truncated else "")
-                                    for field in record.fields)
+                self.header = _header(record)
             weight = record.next_offset - record.start
             if record.number >= record_number and rows and used + weight > MAX_PAGE_BYTES:
                 break
@@ -359,6 +400,33 @@ class CsvPageStore:
             self.index.complete = True
             complete = True
         return CsvPage(start, self.header, tuple(rows), complete, self._revision)
+
+    def advance_filter(self, cancelled):
+        self._refresh()
+        if self.row_index is None:
+            document = self.session.document
+            header = next(iter_records(document, self.separator, cancelled=cancelled), None)
+            self.header = _header(header) if header is not None else ()
+            self.row_index = (CsvFilterIndex(document, self.separator, self.query) if self.sort is None else
+                              CsvSortIndex(document, self.separator, self.sort, self.query))
+        index = self.row_index
+        index.advance(cancelled)
+        return CsvFilterProgress(self.header, index.revision, index.count, index.scanned, index.size, index.complete)
+
+    def _indexed_page(self, start, count, cancelled):
+        index = self.row_index
+        if index is None:
+            return CsvPage(start, self.header, (), False, self._revision)
+        rows = []
+        used = 0
+        for number, offset in enumerate(index.offsets(start, count), start + 1):
+            record = next(iter_records(self.session.document, self.separator, offset=offset,
+                                       number=number, cancelled=cancelled))
+            used += record.next_offset - record.start
+            if rows and used > MAX_PAGE_BYTES:
+                break
+            rows.append(record)
+        return CsvPage(start, self.header, tuple(rows), index.complete, self._revision)
 
     def replace_cell(self, row, column, value, cancelled=lambda: False):
         if row < 0 or column < 0:
@@ -377,4 +445,8 @@ class CsvPageStore:
             raise CsvCancelled()
         self.session.select(field.start, field.end)
         self.session.replace(serialized.decode("utf-8"))
-        self._refresh()
+        if not self.indexed:
+            self.index.truncate(record.number)
+            self._revision = self.session.document.revision
+        else:
+            self._refresh()

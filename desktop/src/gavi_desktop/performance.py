@@ -8,6 +8,8 @@ from collections import deque
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
+from .i18n import tr
+
 SAMPLE_LABELS = {
     "paint_ms": "Paint",
     "frame_interval_ms": "Frame interval",
@@ -110,16 +112,24 @@ class PerformanceOverlay(QWidget):
         self.monitor = monitor
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet("PerformanceOverlay { background: rgba(20, 20, 20, 220); }"
-                           "QLabel { color: white; font-family: monospace; }")
+        self._apply_style("rgba(20, 20, 20, 220)", "rgba(255, 255, 255, 32)", "white")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setContentsMargins(10, 8, 10, 8)
         self.label = QLabel(self)
         layout.addWidget(self.label)
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.refresh)
         self.hide()
+
+    def _apply_style(self, bg, border, text):
+        self.setStyleSheet(
+            f"PerformanceOverlay {{ background: {bg}; border: 1px solid {border}; border-radius: 7px; }}"
+            f"QLabel {{ color: {text}; font-family: 'Cascadia Mono', 'Consolas', monospace; }}"
+        )
+
+    def apply_theme(self, theme):
+        self._apply_style(theme.hud_bg, theme.hud_border, theme.hud_text)
 
     def set_enabled(self, enabled):
         self.monitor.set_enabled(enabled)
@@ -139,17 +149,17 @@ class PerformanceOverlay(QWidget):
         for name, label in SAMPLE_LABELS.items():
             stats = snapshot["samples"][name]
             if stats is None:
-                rows.append(f"{label}: 미측정")
+                rows.append(tr("{label}: 미측정", label=label))
             else:
                 unit = " ms" if name.endswith("_ms") else ""
                 rows.append(f"{label}: {stats['latest']:.2f}{unit}  "
                             f"P95 {stats['p95']:.2f}{unit}  P99 {stats['p99']:.2f}{unit}")
         for name, label in COUNTER_LABELS.items():
             value = snapshot["counts"][name]
-            rows.append(f"{label}: {'미측정' if value is None else value}")
+            rows.append(f"{label}: {tr('미측정') if value is None else value}")
         hits = snapshot["counts"]["cache_hits"]
         misses = snapshot["counts"]["cache_misses"]
-        rate = "미측정"
+        rate = tr("미측정")
         if hits is not None and misses is not None and hits + misses:
             rate = f"{100 * hits / (hits + misses):.1f}%"
         rows.append(f"Cache hit rate: {rate}")

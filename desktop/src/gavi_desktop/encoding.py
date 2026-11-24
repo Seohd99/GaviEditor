@@ -13,6 +13,8 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 
+from .i18n import error_text, tr
+
 SAMPLE_LIMIT = 64 * 1024
 CHUNK_LIMIT = 64 * 1024
 
@@ -229,7 +231,7 @@ def export_encoded_copy(reader, path, target, *, source="utf-8", source_bom=Fals
         except OSError as exc:
             if not committed:
                 raise
-            warning = f"변환 사본은 저장했지만 임시 파일을 정리하지 못했습니다: {temporary}: {exc}"
+            warning = tr("변환 사본은 저장했지만 임시 파일을 정리하지 못했습니다: {path}: {error}", path=temporary, error=error_text(exc))
     return warning
 
 

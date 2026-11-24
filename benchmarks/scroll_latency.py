@@ -17,6 +17,8 @@ from measure_reader import peak_memory_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
+# Measure with the default editor font, never the user's saved preference.
+os.environ["GAVI_EDITOR_CONFIG_DIR"] = str(Path(tempfile.gettempdir()) / "gavi-scroll-latency-config")
 sys.path.insert(0, str(ROOT / "desktop" / "src"))
 
 
@@ -72,6 +74,8 @@ def main():
     parser.add_argument("--utf8-korean", action="store_true", help="use UTF-8 Korean text in edit mode")
     parser.add_argument("--csv", action="store_true", help="measure the virtual CSV table")
     parser.add_argument("--csv-original-wheel", action="store_true", help="use Qt's original CSV wheel handling")
+    parser.add_argument("--syntax-js", action="store_true",
+                        help="read a JavaScript file and wait for syntax colours before scrolling")
     args = parser.parse_args()
     if args.utf16 and not args.edit:
         parser.error("--utf16 requires --edit")
@@ -83,6 +87,8 @@ def main():
         parser.error("--csv cannot be combined with --edit, --baseline-exe or --overlay")
     if args.csv_original_wheel and not args.csv:
         parser.error("--csv-original-wheel requires --csv")
+    if args.syntax_js and (args.csv or args.utf16 or args.cp949 or args.utf8_korean or args.line_bytes < 40):
+        parser.error("--syntax-js requires UTF-8 read or edit mode and at least 40 bytes per line")
     if args.csv and args.line_bytes < 3:
         parser.error("CSV lines need at least three bytes")
     if min(args.events, args.interval_ms, args.lines, args.line_bytes) < 1 or args.timeout <= 0:
@@ -137,7 +143,7 @@ def main():
 
     app = QApplication([])
     with tempfile.TemporaryDirectory(prefix="gavi-scroll-") as directory:
-        path = Path(directory) / "input.txt"
+        path = Path(directory) / ("input.js" if args.syntax_js else "input.txt")
         if args.csv:
             left = (args.line_bytes - 2) // 2
             line = b"x" * left + b"," + b"y" * (args.line_bytes - left - 2) + b"\n"
@@ -146,6 +152,9 @@ def main():
             line = body + b" " * (args.line_bytes - 1 - len(body)) + b"\n"
         elif args.utf8_korean:
             body = "가".encode() * ((args.line_bytes - 1) // 3)
+            line = body + b" " * (args.line_bytes - 1 - len(body)) + b"\n"
+        elif args.syntax_js:
+            body = b"  const value = call('text', 42); // note"
             line = body + b" " * (args.line_bytes - 1 - len(body)) + b"\n"
         else:
             line = b"x" * (args.line_bytes - 1) + b"\n"
@@ -174,10 +183,23 @@ def main():
             else:
                 wait_until(lambda: bool(window.checkpoints))
 
+        syntax_spans = None
+        if args.syntax_js:
+            if not hasattr(window.reader, "highlight"):
+                raise RuntimeError("native highlighter unavailable")
+            wait_until(lambda: window.viewer._syntax is not None)
+            syntax_spans = len(window.viewer._syntax)
         if args.edit or args.csv:
             if not window.begin_edit():
                 raise RuntimeError("editable native engine unavailable")
             wait_until(lambda: window.edit_pending == 0 and window.edit_canvas.isEnabled())
+        if args.syntax_js and args.edit:
+            def coloured():
+                state = window.edit_canvas._syntax
+                return state is not None and state.valid and state.current == window.edit_canvas.page.revision
+
+            wait_until(coloured)
+            syntax_spans = len(window.edit_canvas._syntax.spans)
         if args.csv:
             window.start_csv(b",")
             wait_until(lambda: window.csv_model is not None and window.csv_model.rowCount() >= 1
@@ -275,6 +297,7 @@ def main():
                          "line_bytes_including_lf": len(line), "newline": "LF",
                          "source_encoding": "utf-16-le-bom" if args.utf16 else "cp949" if args.cp949 else "utf-8",
                          "korean_utf8": args.utf8_korean,
+                         "syntax_js_spans": syntax_spans,
                          "viewport": [canvas.viewport().width(), canvas.viewport().height()],
                          "mode": "csv" if args.csv else "edit" if args.edit else "read",
                          "offset_unit": "rows" if args.csv else "bytes",

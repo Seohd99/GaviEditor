@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from .encoded_save import save_encoded_document
+from .i18n import tr
 
 
 @dataclass
@@ -48,7 +49,7 @@ class EncodedDocument:
 
     def _check_source(self):
         if not self.source.check_unchanged():
-            raise OSError("원본 파일이 외부에서 변경되었습니다.")
+            raise OSError(tr("원본 파일이 외부에서 변경되었습니다."))
 
     def read(self, offset, length):
         self._check_source()

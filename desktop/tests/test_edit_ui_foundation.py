@@ -10,7 +10,7 @@ from gavi_desktop.editing import Selection
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QColor, QInputMethodEvent, QTextCharFormat
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QVBoxLayout, QWidget
 from test_editing import MemoryDocument
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -49,6 +49,64 @@ def test_canvas_dispatches_input_and_maps_mouse_to_byte_boundaries():
     canvas.close()
 
 
+def test_only_the_viewport_is_opaque_so_frame_margins_are_repainted():
+    # The scroll area paints only its frame; marking it opaque left stale
+    # pixels (a dragged tab's ghost border) in the margins around the viewport.
+    QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    assert not canvas.testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    assert canvas.viewport().testAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+    canvas.close()
+
+
+def test_caret_blinks_only_in_focused_canvas_and_respects_system_setting():
+    app = QApplication.instance() or QApplication([])
+    original_interval = app.cursorFlashTime()
+    app.setCursorFlashTime(400)
+    window = QWidget()
+    layout = QVBoxLayout(window)
+    left, right = EditCanvas(), EditCanvas()
+    layout.addWidget(left)
+    layout.addWidget(right)
+    page = read_edit_page(MemoryDocument(b""), 0, 1)
+    for canvas in (left, right):
+        canvas.show_edit_page(page, Selection(0, 0))
+    window.show()
+    window.activateWindow()
+
+    def caret_pixel(canvas):
+        point = canvas._caret_rect().center()
+        return canvas.viewport().grab().toImage().pixelColor(point)
+
+    try:
+        left.setFocus()
+        wait_for(app, lambda: left.hasFocus() and left._caret_visible)
+        assert caret_pixel(left) == left.palette().text().color()
+        assert left._caret_timer.isActive()
+        wait_for(app, lambda: not left._caret_visible)
+        assert caret_pixel(left) == left.palette().base().color()
+        QTest.keyClick(left, Qt.Key.Key_Right)
+        assert left._caret_visible and caret_pixel(left) == left.palette().text().color()
+
+        right.setFocus()
+        wait_for(app, lambda: right.hasFocus() and not left.hasFocus())
+        assert not left._caret_timer.isActive()
+        assert caret_pixel(left) == left.palette().base().color()
+        assert right._caret_visible and right._caret_timer.isActive()
+
+        wait_for(app, lambda: not right._caret_visible)
+        QApplication.sendEvent(right, QInputMethodEvent("한", []))
+        assert right._caret_visible and right._composition_layout() is not None
+
+        app.setCursorFlashTime(0)
+        right._reset_caret_blink()
+        assert right._caret_visible and not right._caret_timer.isActive()
+    finally:
+        window.close()
+        app.setCursorFlashTime(original_interval)
+        app.processEvents()
+
+
 def test_horizontal_scroll_exposes_long_line_and_maps_caret_and_mouse():
     app = QApplication.instance() or QApplication([])
     canvas = EditCanvas()
@@ -70,13 +128,35 @@ def test_horizontal_scroll_exposes_long_line_and_maps_caret_and_mouse():
     canvas.close()
 
 
+def test_exact_viewport_rows_and_trailing_empty_line_control_scrollbar():
+    app = QApplication.instance() or QApplication([])
+    canvas = EditCanvas()
+    canvas.resize(500, 150)
+    canvas.show()
+    app.processEvents()
+    rows = max(1, canvas.viewport().height() // canvas.line_height())
+    without_extra_line = MemoryDocument(b"row\n" * (rows - 1) + b"last")
+    page = read_edit_page(without_extra_line, 0, rows)
+    canvas.show_edit_page(page, Selection(0, 0), without_extra_line.size)
+    app.processEvents()
+    assert not canvas.verticalScrollBar().isVisible()
+
+    with_extra_line = MemoryDocument(b"row\n" * rows)
+    page = read_edit_page(with_extra_line, 0, rows)
+    assert page.trailing_empty_unshown
+    canvas.show_edit_page(page, Selection(0, 0), with_extra_line.size)
+    app.processEvents()
+    assert canvas.verticalScrollBar().isVisible()
+    canvas.close()
+
+
 def test_caret_and_ime_use_next_row_at_continuation_boundary():
     app = QApplication.instance() or QApplication([])
     canvas = EditCanvas()
     canvas.resize(400, 160)
     canvas.show()
     canvas.show_edit_page(read_edit_page(MemoryDocument(b"x" * 5000), 0, 3), Selection(4096, 4096))
-    assert canvas._caret_rect().y() == canvas.fontMetrics().height()
+    assert canvas._caret_rect().y() == canvas.line_height()
     assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorPosition) == 0
     QApplication.sendEvent(canvas, QInputMethodEvent("z", []))
     assert canvas._composition_layout()[0] == 1
@@ -140,7 +220,9 @@ def test_preedit_layout_honors_selection_format_and_utf16_cursor_without_editing
     assert applied[0].format.background().color() == QColor("yellow")
     assert applied[0].format.fontUnderline()
     assert canvas._preedit_cursor == (2, True, QColor("blue"))
-    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorRectangle) == composition[2]
+    # Painting uses viewport coordinates; Qt expects the focus widget's.
+    assert canvas.inputMethodQuery(Qt.InputMethodQuery.ImCursorRectangle) == composition[2].translated(
+        canvas.viewport().pos())
     assert not commands
     hidden = [QInputMethodEvent.Attribute(QInputMethodEvent.AttributeType.Cursor, 0, 0)]
     QApplication.sendEvent(canvas, QInputMethodEvent("한", hidden))
@@ -152,7 +234,7 @@ def test_preedit_layout_honors_selection_format_and_utf16_cursor_without_editing
     app.processEvents()
 
 
-def test_controller_serializes_rapid_input_and_rejects_stale_selection():
+def test_controller_serializes_rapid_input_maps_own_edits_and_rejects_unknown_revisions():
     core = pytest.importorskip("gavi_core")
     if not hasattr(core, "EditableDocument"):
         pytest.skip("editable native extension not built")
@@ -170,9 +252,29 @@ def test_controller_serializes_rapid_input_and_rejects_stale_selection():
     wait_for(app, lambda: len(updates) >= 4 and controller.idle())
     assert updates[-1][0].lines[0].text == "abc"
     assert updates[-1][1] == Selection(3, 3)
+    abc_revision = updates[-1][0].revision
+    # A page from before the typing: the click at its caret stays after the
+    # typed text instead of being rejected or splitting the input order.
     controller.select(0, 0, revision)
-    wait_for(app, lambda: bool(errors))
-    assert "변경" in errors[-1]
+    wait_for(app, lambda: controller.idle() and updates[-1][1] == Selection(3, 3))
+    controller.select(1, 1, abc_revision)
+    controller.command("insert", "X")
+    # Clicked before "c" on the "abc" page; "X" was queued before the click.
+    controller.select(2, 2, abc_revision)
+    wait_for(app, lambda: controller.idle() and updates[-1][0].lines[0].text == "aXbc")
+    assert updates[-1][1] == Selection(3, 3) and not errors
+    stale = updates[-1][0].revision
+    # Undo is not a replacement this session can map: real protection stays.
+    controller.command("undo")
+    controller.select(1, 1, stale)
+    wait_for(app, lambda: bool(errors) and controller.idle())
+    assert "변경" in errors[-1] and len(errors) == 1
+    assert updates[-1][0].lines[0].text == "abc" and updates[-1][1] == Selection(1, 1)
+    # The rest of a drag on that stale page is dropped without more warnings.
+    controller.select(None, 2, stale)
+    controller.select(3, 3, 10 ** 12)
+    wait_for(app, lambda: len(errors) == 2 and controller.idle())
+    assert updates[-1][1] == Selection(1, 1)
     controller.command("undo")
     wait_for(app, lambda: updates[-1][0].lines[0].text == "ab")
     controller.close()
@@ -185,7 +287,7 @@ def test_edit_seek_cancels_inflight_search(monkeypatch):
     entered = threading.Event()
     cancelled = threading.Event()
 
-    def slow_search(_document, _text, _start, is_cancelled):
+    def slow_search(_document, _text, _start, is_cancelled, *, case_sensitive=True):
         entered.set()
         deadline = time.monotonic() + 5
         while not is_cancelled() and time.monotonic() < deadline:
@@ -219,7 +321,7 @@ def test_edit_input_cancels_stale_background_position(monkeypatch):
     cancelled = threading.Event()
     controller = EditController(core.EditableDocument)
 
-    def slow_position(_document, _revision, _caret, is_cancelled):
+    def slow_position(_document, _revision, _caret, is_cancelled, *, origin=None, unchanged=None):
         entered.set()
         deadline = time.monotonic() + 5
         while not is_cancelled() and time.monotonic() < deadline:
@@ -242,3 +344,49 @@ def test_edit_input_cancels_stale_background_position(monkeypatch):
     finally:
         controller.close()
         controller.wait()
+
+
+def test_text_area_shows_ibeam_cursor_while_gutter_and_table_use_arrow_cursor():
+    from gavi_desktop.app import Viewer
+    from gavi_desktop.csv_table import CsvTableView
+
+    app = QApplication.instance() or QApplication([])
+    viewer = Viewer()
+    viewer.resize(500, 200)
+    viewer.show()
+    canvas = EditCanvas(viewer.viewport())
+    canvas.resize(500, 200)
+    canvas.hide()
+    table = CsvTableView(viewer.viewport())
+    table.resize(500, 200)
+    table.hide()
+    try:
+        for widget in (viewer, canvas):
+            if widget is canvas:
+                canvas.show()
+            widget.set_line_numbers(True)
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+            assert widget.verticalScrollBar().cursor().shape() == Qt.CursorShape.ArrowCursor
+            assert widget.horizontalScrollBar().cursor().shape() == Qt.CursorShape.ArrowCursor
+            QTest.mouseMove(widget.viewport(), QPoint(2, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+            QTest.mouseMove(widget.viewport(), QPoint(widget.text_origin() + 10, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+            QTest.mouseMove(widget.viewport(), QPoint(2, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+            widget.set_line_numbers(False)
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+            QTest.mouseMove(widget.viewport(), QPoint(2, 10))
+            app.processEvents()
+            assert widget.viewport().cursor().shape() == Qt.CursorShape.IBeamCursor
+        canvas.hide()
+        table.show()
+        assert table.viewport().cursor().shape() == Qt.CursorShape.ArrowCursor
+        assert table.verticalScrollBar().cursor().shape() == Qt.CursorShape.ArrowCursor
+    finally:
+        viewer.close()
+        app.processEvents()
+

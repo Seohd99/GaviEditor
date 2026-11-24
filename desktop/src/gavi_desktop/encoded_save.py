@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from .encoding import transcode_to_staging
+from .i18n import error_text, tr
 
 
 def _fingerprint(info):
@@ -146,5 +147,5 @@ def save_encoded_document(document, source, path, encoding, *, bom=False, source
             except OSError as exc:
                 if not committed:
                     raise
-                warning = f"저장은 완료했지만 임시 파일을 정리하지 못했습니다: {temporary}: {exc}"
+                warning = tr("저장은 완료했지만 임시 파일을 정리하지 못했습니다: {path}: {error}", path=temporary, error=error_text(exc))
     return warning

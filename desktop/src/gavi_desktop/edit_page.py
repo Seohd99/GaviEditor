@@ -57,6 +57,33 @@ class EditPage:
     lines: tuple[EditLine, ...]
     next_offset: int
     at_end: bool
+    start_offset: int = 0
+    trailing_empty_unshown: bool = False
+    stable_start_revision: int | None = None
+    # (previous revision, start byte, size change) when exactly one
+    # replacement separates this page from the previously published one.
+    edit: tuple[int, int, int] | None = None
+    # position.TopShift from the first row of the previously published page
+    # when the bytes between them are known, so line numbers need no rescan.
+    top_shift: object | None = None
+    # False when the view must stay put although the selection changed
+    # (select all): the canvas then does not scroll sideways to the caret.
+    follow_caret: bool = True
+
+
+def caret_row(lines, caret):
+    """Row that shows caret, as the canvas draws it, or None.
+
+    A continued row's last offset is also the next row's first offset; that
+    shared position belongs to the next row when it is present.
+    """
+    for row, line in enumerate(lines):
+        if (row + 1 < len(lines) and line.continued and
+                line.offsets[-1] == caret == lines[row + 1].offsets[0]):
+            continue
+        if line.offsets[0] <= caret <= line.offsets[-1]:
+            return row
+    return None
 
 
 def read_edit_page(document, offset, count, *, skip_bom=False):
@@ -131,6 +158,7 @@ def read_edit_page(document, offset, count, *, skip_bom=False):
             text = []
             offsets = [offset + index]
     at_end = offset + index == document.size
+    trailing_empty_unshown = at_end and raw.endswith((b"\r", b"\n")) and len(rows) >= count
     if len(rows) < count and (start != index or not rows or (at_end and raw.endswith((b"\r", b"\n")))):
         rows.append(EditLine("".join(text), tuple(offsets), not at_end))
-    return EditPage(revision, tuple(rows), offset + index, at_end)
+    return EditPage(revision, tuple(rows), offset + index, at_end, offset, trailing_empty_unshown)
