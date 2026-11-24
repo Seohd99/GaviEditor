@@ -1,4 +1,5 @@
 """Bounded, byte-oriented access independent of Qt and the Rust implementation."""
+import codecs
 import re
 import threading
 import time
@@ -67,6 +68,42 @@ def starts(data):
     return (match.end() for match in _NEWLINE.finditer(data))
 
 
+def newline_kinds(lf, cr, crlf):
+    """Return the found line-ending kinds as a frozenset of "LF", "CR" and "CRLF"."""
+    return frozenset(name for name, found in (("LF", lf), ("CR", cr), ("CRLF", crlf)) if found)
+
+
+def _utf8_length(lead):
+    if 0xC2 <= lead <= 0xDF:
+        return 2
+    if 0xE0 <= lead <= 0xEF:
+        return 3
+    if 0xF0 <= lead <= 0xF4:
+        return 4
+    return 1
+
+
+def _skip_partial_utf8(raw, pos):
+    """Move a position inside a valid UTF-8 character to the end of that character.
+
+    Invalid or window-truncated sequences keep the position so the decoder shows
+    those source bytes as replacement characters instead of hiding them.
+    """
+    for start in range(pos - 1, max(pos - 4, -1), -1):
+        lead = raw[start]
+        if lead & 0xC0 == 0x80:
+            continue
+        end = start + _utf8_length(lead)
+        if end <= pos:
+            return pos
+        try:
+            raw[start:end].decode('utf-8')
+        except UnicodeDecodeError:
+            return pos
+        return end
+    return pos
+
+
 def checked_window(reader, offset, length):
     if not reader.check_unchanged():
         raise OSError(tr("파일이 외부에서 변경되었습니다. 다시 여세요."))
@@ -88,6 +125,8 @@ class Page:
     truncated: bool
     at_end: bool = False
     boundary_uncertain: bool = False
+    # Byte offset of each line's first byte; empty when unknown (encoded views).
+    line_starts: tuple[int, ...] = ()
 
 
 def _page_window(reader, offset, limit):
@@ -104,29 +143,56 @@ def _page_window(reader, offset, limit):
     pos = breaks[previous - 1] if previous else 0
     if begin and pos == 0:
         pos = relative
-        while pos < len(raw) and raw[pos] & 0xC0 == 0x80:
-            pos += 1
+        if 0 < pos < len(raw) and raw[pos - 1] == 13 and raw[pos] == 10:
+            pos += 1  # between the CR and LF of one CRLF: start at the next line
+        else:
+            pos = _skip_partial_utf8(raw, pos)
     return offset, begin, raw, breaks, pos
 
 
 def read_page(reader, offset, count, limit=MAX_READ):
-    """Read a bounded window; align arbitrary offsets to a UTF-8 line fragment."""
+    """Read a bounded window; align arbitrary offsets to a UTF-8 line fragment.
+
+    When the window ends before EOF, a valid character continuing past it is
+    left for the page at ``next_offset``; ``next_offset`` also skips the LF of
+    a CRLF split by the window end.
+    """
     offset, begin, raw, breaks, pos = _page_window(reader, offset, limit)
     end_index = bisect_right(breaks, pos) + count - 1
     end = breaks[end_index] if count > 0 and end_index < len(breaks) else len(raw)
+    cut = end == len(raw) and begin + end < reader.size
     content = raw[pos:end]
     monitor = getattr(reader, 'monitor', None)
     measured = monitor is not None and monitor.enabled
     started = time.perf_counter() if measured else 0
-    lines = re.split(r'\r\n|\r|\n', content.decode('utf-8', errors='replace'))
+    if cut:
+        decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
+        text = decoder.decode(content, final=False)
+        pending = len(decoder.getstate()[0])
+        if pending and end - pending > max(pos, offset - begin):
+            end -= pending
+            content = raw[pos:end]
+        elif pending:
+            # Too little room to defer it without stalling: show it replaced.
+            text += decoder.decode(b'', final=True)
+    else:
+        text = content.decode('utf-8', errors='replace')
+    lines = re.split(r'\r\n|\r|\n', text)
     if measured:
         monitor.record('decode_ms', (time.perf_counter() - started) * 1000)
     if content.endswith((b'\r', b'\n')):
         lines.pop()
     if not lines and offset == reader.size:
         lines = ['']
-    truncated = end == len(raw) and begin + end < reader.size and (not content.endswith((b'\r', b'\n')))
-    return Page(begin + pos, tuple(lines[:count]), begin + end, truncated)
+    truncated = cut and not content.endswith((b'\r', b'\n'))
+    next_offset = begin + end
+    if (cut and end == len(raw) and raw.endswith(b'\r')
+            and checked_read(reader, next_offset, 1) == b'\n'):
+        next_offset += 1
+    lines = tuple(lines[:count])
+    first_break = bisect_right(breaks, pos)
+    line_starts = (begin + pos, *(begin + item for item in breaks[first_break:first_break + len(lines) - 1]))
+    return Page(begin + pos, lines, next_offset, truncated, line_starts=line_starts[:len(lines)])
 
 
 def read_viewport(reader, offset, count):
@@ -147,7 +213,7 @@ def read_viewport(reader, offset, count):
             page = read_page(reader, 0, count)
             clamped = True
     at_end = clamped or len(page.lines) >= count or offset >= reader.size
-    return Page(page.offset, page.lines, page.next_offset, page.truncated, at_end)
+    return Page(page.offset, page.lines, page.next_offset, page.truncated, at_end, line_starts=page.line_starts)
 
 
 class ScrollCancelled(Exception):
@@ -209,11 +275,19 @@ def move_lines(reader, offset, lines, cancelled=None):
     return offset
 
 
-def build_index(reader, cancelled, progress, stride=1024):
-    """Sparse line checkpoints, with CRLF handled across chunk boundaries."""
+def build_index(reader, cancelled, progress, stride=1024, *, newline_progress=None):
+    """Sparse line checkpoints, with CRLF handled across chunk boundaries.
+
+    ``newline_progress``, when given, receives a frozenset of the line-ending
+    kinds ("LF", "CR", "CRLF") found by this same pass whenever a kind is
+    added, and the final set once the whole file was read without
+    cancellation (an empty set for a file without line endings).
+    """
     checkpoints = [(0, 0)]
     offset = line = 0
     pending_cr = False
+    lf = cr = crlf = False
+    reported = frozenset()
     while offset < reader.size and not cancelled():
         data = checked_read(reader, offset, min(CHUNK, reader.size - offset))
         if not data:
@@ -222,17 +296,19 @@ def build_index(reader, cancelled, progress, stride=1024):
             absolute = offset + i
             if pending_cr:
                 pending_cr = False
+                line += 1
                 if b == 10:
-                    line += 1
+                    crlf = True
                     if line % stride == 0:
                         checkpoints.append((line, absolute + 1))
                     continue
-                line += 1
+                cr = True
                 if line % stride == 0:
                     checkpoints.append((line, absolute))
             if b == 13:
                 pending_cr = True
             elif b == 10:
+                lf = True
                 line += 1
                 if line % stride == 0:
                     checkpoints.append((line, absolute + 1))
@@ -240,9 +316,18 @@ def build_index(reader, cancelled, progress, stride=1024):
         if len(checkpoints) > 65536:
             checkpoints = checkpoints[::2]
             stride *= 2
+        if newline_progress is not None:
+            kinds = newline_kinds(lf, cr, crlf)
+            if kinds != reported:
+                reported = kinds
+                newline_progress(kinds)
         progress(offset, reader.size)
-    if pending_cr and not cancelled():
+    complete = offset >= reader.size and not cancelled()
+    if pending_cr and complete:
+        cr = True
         line += 1
         if line % stride == 0:
             checkpoints.append((line, offset))
+    if complete and newline_progress is not None:
+        newline_progress(newline_kinds(lf, cr, crlf))
     return checkpoints, line + 1

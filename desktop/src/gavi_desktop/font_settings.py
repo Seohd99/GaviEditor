@@ -1,7 +1,6 @@
-"""Per-user display preferences (font, line numbers) shared by every view.
+"""Per-user preferences shared by every view.
 
-The preferences change only how text is drawn. They never touch document
-bytes, encodings or CSV data.
+Changing a preference does not itself alter document bytes, encodings or CSV data.
 """
 
 import math
@@ -10,16 +9,22 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QObject, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QFontDatabase
+from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
 
 from .i18n import DEFAULT_LANGUAGE, LANGUAGES
+from .theme import THEMES, default_theme, get_theme
 
 MIN_POINT_SIZE = 6
 MAX_POINT_SIZE = 72
 FALLBACK_POINT_SIZE = 10
+DEFAULT_FONT_FAMILY = "Malgun Gothic"
 SETTINGS_ORGANIZATION = "GaviEditor"
 SETTINGS_APPLICATION = "GaviEditor"
 CONFIG_DIR_ENV = "GAVI_EDITOR_CONFIG_DIR"
+OPEN_MODES = ("ask", "read", "edit")
+TAB_WIDTHS = (2, 4, 8)
+DEFAULT_TAB_WIDTH = 4
+MAX_TAB_WIDTH = 16
 SAVE_DELAY_MS = 500
 _GROUP = "font"
 _VIEW_GROUP = "view"
@@ -32,9 +37,9 @@ def clamp_point_size(size):
 
 
 def default_font():
-    """Return the font Gavi Editor used before the preference existed."""
-    font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    size = font.pointSizeF()
+    """Use Malgun Gothic with the previous default size; Qt can substitute it."""
+    size = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).pointSizeF()
+    font = QFont(DEFAULT_FONT_FAMILY)
     font.setPointSize(clamp_point_size(round(size)) if size > 0 else FALLBACK_POINT_SIZE)
     return font
 
@@ -78,6 +83,16 @@ def _parse_weight(value):
     if not 1 <= weight <= 1000:
         return None
     return _nearest_weight(weight)
+
+
+def _parse_tab_width(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        width = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    return width if 1 <= width <= MAX_TAB_WIDTH else None
 
 
 def _parse_bool(value):
@@ -136,18 +151,24 @@ class WheelZoom:
 
 
 class FontSettings(QObject):
-    """Own the display font, line-number visibility, persistence and zoom."""
+    """Own the display font, line numbers, tab width, persistence and zoom."""
 
     changed = Signal(QFont)
     line_numbers_changed = Signal(bool)
     language_changed = Signal(str)
+    open_mode_changed = Signal(str)
+    theme_changed = Signal(str)
+    tab_width_changed = Signal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._default = default_font()
         self._font = QFont(self._default)
         self._line_numbers = True
+        self._tab_width = DEFAULT_TAB_WIDTH
         self._language = DEFAULT_LANGUAGE
+        self._open_mode = "ask"
+        self._theme_override = None
         self.load_problems = ()
         self.last_save_error = None
         self.wheel = WheelZoom()
@@ -156,6 +177,14 @@ class FontSettings(QObject):
         self._save_timer.setInterval(SAVE_DELAY_MS)
         self._save_timer.timeout.connect(self.save)
         self.load()
+        app = QGuiApplication.instance()
+        hints = app.styleHints() if app is not None else None
+        if hints is not None and hasattr(hints, "colorSchemeChanged"):
+            hints.colorSchemeChanged.connect(self._system_color_scheme_changed)
+
+    def _system_color_scheme_changed(self, _scheme=None):
+        if self._theme_override is None:
+            self.theme_changed.emit(self.theme())
 
     @staticmethod
     def _settings():
@@ -232,6 +261,19 @@ class FontSettings(QObject):
         self.language_changed.emit(code)
         return True
 
+    def open_mode(self):
+        return self._open_mode
+
+    def set_open_mode(self, mode):
+        if mode not in OPEN_MODES:
+            raise ValueError(f"unsupported open mode: {mode}")
+        if mode == self._open_mode:
+            return False
+        self._open_mode = mode
+        self._save_timer.start()
+        self.open_mode_changed.emit(mode)
+        return True
+
     def line_numbers(self):
         return self._line_numbers
 
@@ -242,6 +284,34 @@ class FontSettings(QObject):
         self._line_numbers = show
         self._save_timer.start()
         self.line_numbers_changed.emit(show)
+        return True
+
+    def tab_width(self):
+        """Tab stops are this many space widths apart in the text views."""
+        return self._tab_width
+
+    def set_tab_width(self, width):
+        width = _parse_tab_width(width)
+        if width is None:
+            raise ValueError("tab width must be an integer from 1 to 16")
+        if width == self._tab_width:
+            return False
+        self._tab_width = width
+        self._save_timer.start()
+        self.tab_width_changed.emit(width)
+        return True
+
+    def theme(self):
+        return self._theme_override if self._theme_override is not None else default_theme()
+
+    def set_theme(self, name):
+        if name not in THEMES:
+            raise ValueError(f"unsupported theme: {name}")
+        if name == self.theme():
+            return False
+        self._theme_override = name
+        self._save_timer.start()
+        self.theme_changed.emit(name)
         return True
 
     def handle_wheel(self, event):
@@ -258,7 +328,10 @@ class FontSettings(QObject):
         settings = self._settings()
         font = QFont(self._default)
         line_numbers = True
+        tab_width = DEFAULT_TAB_WIDTH
         language = DEFAULT_LANGUAGE
+        open_mode = "ask"
+        theme_override = None
         problems = []
         if settings.status() != QSettings.Status.NoError:
             problems.append("settings")
@@ -270,12 +343,31 @@ class FontSettings(QObject):
                     problems.append("show_line_numbers")
                 else:
                     line_numbers = parsed
+            value = settings.value(f"{_VIEW_GROUP}/tab_width")
+            if value is not None:
+                parsed = _parse_tab_width(value)
+                if parsed is None:
+                    problems.append("tab_width")
+                else:
+                    tab_width = parsed
             value = settings.value(f"{_VIEW_GROUP}/language")
             if value is not None:
                 if isinstance(value, str) and value.strip() in LANGUAGES:
                     language = value.strip()
                 else:
                     problems.append("language")
+            value = settings.value(f"{_VIEW_GROUP}/theme")
+            if value is not None:
+                if isinstance(value, str) and value.strip() in THEMES:
+                    theme_override = value.strip()
+                else:
+                    problems.append("theme")
+            value = settings.value("open/mode")
+            if value is not None:
+                if isinstance(value, str) and value.strip() in OPEN_MODES:
+                    open_mode = value.strip()
+                else:
+                    problems.append("open_mode")
             settings.beginGroup(_GROUP)
             values = {key: settings.value(key) for key in ("font_family", "font_size", "font_weight", "font_italic")}
             settings.endGroup()
@@ -294,7 +386,10 @@ class FontSettings(QObject):
         self.load_problems = tuple(problems)
         self._font = font
         self._line_numbers = line_numbers
+        self._tab_width = tab_width
         self._language = language
+        self._open_mode = open_mode
+        self._theme_override = theme_override
         return not problems
 
     def save(self):
@@ -307,7 +402,13 @@ class FontSettings(QObject):
         settings.setValue("font_italic", self._font.italic())
         settings.endGroup()
         settings.setValue(f"{_VIEW_GROUP}/show_line_numbers", self._line_numbers)
+        settings.setValue(f"{_VIEW_GROUP}/tab_width", self._tab_width)
         settings.setValue(f"{_VIEW_GROUP}/language", self._language)
+        if self._theme_override is not None:
+            settings.setValue(f"{_VIEW_GROUP}/theme", self._theme_override)
+        else:
+            settings.remove(f"{_VIEW_GROUP}/theme")
+        settings.setValue("open/mode", self._open_mode)
         settings.sync()
         # A malformed file is rewritten with valid values and still reports
         # FormatError from its initial read, so only access errors fail.
@@ -343,3 +444,7 @@ def font_settings():
 
 def current_font():
     return font_settings().font()
+
+
+def current_theme():
+    return get_theme(font_settings().theme())

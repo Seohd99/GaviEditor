@@ -19,18 +19,29 @@ _CP949_ANCHORS = bytes(1 if byte <= 0x40 or 0x5B <= byte <= 0x60 or 0x7B <= byte
 _EUC_KR_ANCHORS = bytes(1 if byte <= 0x7F else 0 for byte in range(256))
 
 
-def _breaks(data, encoding):
-    if encoding not in _UTF16:
-        return [match.end() for match in _SINGLE.finditer(data)]
-    result = []
+def _utf16_newlines(data, encoding):
+    """Yield (end, terminator) for newlines aligned to UTF-16 code units."""
     last = 0
     pattern = _LE if encoding == "utf-16-le" else _BE
     for match in pattern.finditer(data):
         if match.start() % 2 or match.start() < last:
             continue
-        last = match.start() + len(match.group(1))
-        result.append(last)
-    return result
+        value = match.group(1)
+        last = match.start() + len(value)
+        yield last, value
+
+
+def _newlines(data, encoding):
+    """Yield (end, terminator) for each newline in the encoding's code units."""
+    if encoding in _UTF16:
+        return _utf16_newlines(data, encoding)
+    return ((match.end(), match.group()) for match in _SINGLE.finditer(data))
+
+
+def _breaks(data, encoding):
+    if encoding not in _UTF16:
+        return [match.end() for match in _SINGLE.finditer(data)]
+    return [end for end, _ in _utf16_newlines(data, encoding)]
 
 
 def _window(reader, offset, encoding, limit):
@@ -193,14 +204,23 @@ def move_lines(reader, offset, lines, encoding, cancelled=None):
     return offset
 
 
-def build_index(reader, encoding, cancelled, progress, stride=1024):
-    """Build bounded sparse checkpoints with CRLF spanning chunks."""
+def build_index(reader, encoding, cancelled, progress, stride=1024, *, newline_progress=None):
+    """Build bounded sparse checkpoints with CRLF spanning chunks.
+
+    ``newline_progress``, when given, receives a frozenset of the line-ending
+    kinds ("LF", "CR", "CRLF") found by this same pass whenever a kind is
+    added, and the final set once the whole file was read without
+    cancellation (an empty set for a file without line endings).
+    """
     if encoding not in _SUPPORTED:
         raise ValueError("invalid encoding")
     checkpoints = [(0, 0)]
     offset = line = 0
     pending = b""
     cr = "\r".encode(encoding)
+    names = {"\n".encode(encoding): "LF", cr: "CR", "\r\n".encode(encoding): "CRLF"}
+    found = set()
+    reported = frozenset()
     while offset < reader.size and not cancelled():
         length = min(CHUNK, reader.size - offset)
         block = checked_read(reader, offset, length)
@@ -211,17 +231,25 @@ def build_index(reader, encoding, cancelled, progress, stride=1024):
         pending = b""
         if offset + length < reader.size and raw.endswith(cr):
             pending, raw = cr, raw[:-len(cr)]
-        for end in _breaks(raw, encoding):
+        for end, value in _newlines(raw, encoding):
             line += 1
+            found.add(value)
             if line % stride == 0:
                 checkpoints.append((line, base + end))
         offset += length
         if len(checkpoints) > 65536:
             checkpoints = checkpoints[::2]
             stride *= 2
+        if newline_progress is not None and len(found) != len(reported):
+            reported = frozenset(names[value] for value in found)
+            newline_progress(reported)
         progress(offset, reader.size)
-    if pending and not cancelled():
+    complete = offset >= reader.size and not cancelled()
+    if pending and complete:
+        found.add(cr)
         line += 1
         if line % stride == 0:
             checkpoints.append((line, offset))
+    if complete and newline_progress is not None:
+        newline_progress(frozenset(names[value] for value in found))
     return checkpoints, line + 1

@@ -18,7 +18,7 @@ from .i18n_ko_errors import ERROR_PREFIXES_KO, ERRORS_KO
 LANGUAGES = {"ko": "한국어", "en": "English"}
 DEFAULT_LANGUAGE = "ko"
 # Shown in both languages because the new language applies only after restart.
-RESTART_NOTICE = "프로그램을 다시 시작하면 언어 설정이 적용됩니다.\nRestart Gavi Editor to apply the language setting."
+RESTART_NOTICE = "프로그램을 다시 시작하면 언어 설정이 적용됩니다.\nRestart gaviEditor to apply the language setting."
 
 _language = DEFAULT_LANGUAGE
 _installed = []

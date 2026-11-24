@@ -60,6 +60,299 @@ def test_tab_shortcuts_work_from_focused_edit_canvas(monkeypatch):
                 pane.edit_controller.wait()
 
 
+def test_split_background_updates_do_not_move_focus_or_input(monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.resize(1000, 700)
+    window.show()
+    window.activateWindow()
+    try:
+        left = window.new_document()
+        wait_for(app, lambda: left._edit_loaded and left.edit_pending == 0)
+        right = window.new_document()
+        wait_for(app, lambda: right._edit_loaded and right.edit_pending == 0)
+        window.set_split(True)
+        wait_for(app, lambda: left.edit_pending == 0 and right.edit_pending == 0)
+        left.edit_canvas.setFocus()
+        wait_for(app, lambda: left.edit_canvas.hasFocus() and window.current_session() is left)
+
+        # Both resize and an explicit background page update must leave the
+        # user's active pane alone, even when the other pane is visible.
+        window.resize(1031, 741)
+        app.processEvents()
+        right._edit_rows(12)
+        wait_for(app, lambda: left.edit_pending == 0 and right.edit_pending == 0)
+        assert left.edit_canvas.hasFocus() and window.current_session() is left
+        QTest.keyClicks(app.focusWidget(), "X")
+        wait_for(app, lambda: left.edit_pending == 0 and left.edit_dirty)
+        assert left.edit_controller._session.document.read(0, 1) == b"X"
+        assert right.edit_controller._session.document.size == 0
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_edit_open_and_save_leave_active_canvas_ready_for_typing(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    path = tmp_path / "editable.txt"
+    path.write_bytes(b"abc\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    window.activateWindow()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        pane.viewer.setFocus()
+        QTest.keyClick(pane.viewer, Qt.Key.Key_E, Qt.KeyboardModifier.ControlModifier)
+        wait_for(app, lambda: pane._edit_loaded and pane.edit_pending == 0)
+        assert pane.edit_canvas.hasFocus()
+        QTest.keyClicks(app.focusWidget(), "X")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        assert window.save_current()
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_dirty and not pane.edit_saving)
+        assert pane.edit_canvas.hasFocus()
+        QTest.keyClicks(app.focusWidget(), "Y")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        assert pane.edit_controller._session.document.read(0, 3) == b"XYa"
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_finishing_edit_open_or_save_does_not_steal_other_pane_focus(tmp_path, monkeypatch):
+    from gavi_desktop.edit_controller import EditController
+
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    window.activateWindow()
+    entered, release = threading.Event(), threading.Event()
+    try:
+        left = window.new_document()
+        wait_for(app, lambda: left._edit_loaded and left.edit_pending == 0)
+        original_open = EditController._open
+
+        def delayed_open(controller, factory, path):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("open was not released")
+            return original_open(controller, factory, path)
+
+        monkeypatch.setattr(EditController, "_open", delayed_open)
+        right = window.new_document()
+        assert entered.wait(5)
+        window.set_split(True)
+        left.edit_canvas.setFocus()
+        wait_for(app, lambda: left.edit_canvas.hasFocus())
+        release.set()
+        wait_for(app, lambda: right._edit_loaded and right.edit_pending == 0 and left.edit_pending == 0)
+        assert left.edit_canvas.hasFocus() and window.current_session() is left
+
+        right.edit_canvas.setFocus()
+        right._edit_command("insert", "right")
+        wait_for(app, lambda: right.edit_pending == 0 and right.edit_dirty)
+        entered.clear()
+        release.clear()
+        target = tmp_path / "saved-right.txt"
+
+        def delayed_save(document, path, control):
+            entered.set()
+            if not release.wait(5):
+                raise TimeoutError("save was not released")
+            return document.save(path, control)
+
+        assert right.save_edit(target, core.SaveControl(), delayed_save)
+        assert entered.wait(5)
+        left.edit_canvas.setFocus()
+        wait_for(app, lambda: left.edit_canvas.hasFocus())
+        release.set()
+        wait_for(app, lambda: right.edit_pending == 0 and not right.edit_saving)
+        assert left.edit_canvas.hasFocus() and window.current_session() is left
+        assert target.read_bytes() == b"right"
+    finally:
+        release.set()
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_closing_split_window_prompts_for_both_modified_documents(monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    prompts = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: prompts.append(args) or QMessageBox.StandardButton.Discard)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        left = window.new_document()
+        wait_for(app, lambda: left._edit_loaded and left.edit_pending == 0)
+        left._edit_command("insert", "left")
+        wait_for(app, lambda: left.edit_pending == 0 and left.edit_dirty)
+        right = window.new_document()
+        wait_for(app, lambda: right._edit_loaded and right.edit_pending == 0)
+        right._edit_command("insert", "right")
+        wait_for(app, lambda: right.edit_pending == 0 and right.edit_dirty)
+        window.set_split(True)
+        wait_for(app, lambda: left.edit_pending == 0 and right.edit_pending == 0)
+        assert window.close()
+        assert len(prompts) == 2
+        assert not window.isVisible() and list(window.registry) == []
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+@pytest.mark.parametrize("save_both", [False, True])
+def test_closing_split_window_continues_after_saving_a_document(tmp_path, monkeypatch, save_both):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    target = tmp_path / "right.txt"
+    other_target = tmp_path / "left.txt"
+    prompts = []
+
+    def answer(*args):
+        prompts.append(args)
+        return (QMessageBox.StandardButton.Save if len(prompts) == 1 or save_both
+                else QMessageBox.StandardButton.Discard)
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    monkeypatch.setattr("gavi_desktop.app.QFileDialog.getSaveFileName",
+                        lambda *args: (str(target if len(prompts) == 1 else other_target), ""))
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        left = window.new_document()
+        wait_for(app, lambda: left._edit_loaded and left.edit_pending == 0)
+        left._edit_command("insert", "left")
+        wait_for(app, lambda: left.edit_pending == 0 and left.edit_dirty)
+        right = window.new_document()
+        wait_for(app, lambda: right._edit_loaded and right.edit_pending == 0)
+        right._edit_command("insert", "right")
+        wait_for(app, lambda: right.edit_pending == 0 and right.edit_dirty)
+        window.set_split(True)
+        wait_for(app, lambda: left.edit_pending == 0 and right.edit_pending == 0)
+        assert not window.close()  # saving continues asynchronously
+        wait_for(app, lambda: not window.isVisible())
+        assert len(prompts) == 2
+        assert target.read_bytes() == b"right"
+        if save_both:
+            assert other_target.read_bytes() == b"left"
+        assert list(window.registry) == []
+    finally:
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_failed_save_cancels_window_close_continuation(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Save)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    target = [tmp_path / "missing-directory" / "file.txt"]
+    monkeypatch.setattr("gavi_desktop.app.QFileDialog.getSaveFileName", lambda *args: (str(target[0]), ""))
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        pane = window.new_document()
+        wait_for(app, lambda: pane._edit_loaded and pane.edit_pending == 0)
+        pane._edit_command("insert", "content")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        assert not window.close()
+        wait_for(app, lambda: bool(warnings) and pane.edit_pending == 0 and not pane.edit_saving)
+        assert window.isVisible() and pane.edit_dirty and window._close_after_save is None
+
+        # A later ordinary save-on-tab-close must not close the whole window.
+        target[0] = tmp_path / "file.txt"
+        assert not window.close_tab(0)
+        wait_for(app, lambda: window.tabs.count() == 0)
+        app.processEvents()
+        assert window.isVisible() and target[0].read_bytes() == b"content"
+    finally:
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for retired in window._retired:
+            retired.pool.shutdown(wait=True)
+            if retired.edit_controller is not None:
+                retired.edit_controller.wait()
+
+
+def test_cancelled_save_target_check_cancels_window_close_continuation(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Save)
+    target = tmp_path / "file.txt"
+    monkeypatch.setattr("gavi_desktop.app.QFileDialog.getSaveFileName", lambda *args: (str(target), ""))
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    entered, release = threading.Event(), threading.Event()
+    original = window.registry.prepare_save
+
+    def slow_prepare(path):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError("target inspection did not resume")
+        return original(path)
+
+    window.show()
+    try:
+        pane = window.new_document()
+        wait_for(app, lambda: pane._edit_loaded and pane.edit_pending == 0)
+        pane._edit_command("insert", "content")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        monkeypatch.setattr(window.registry, "prepare_save", slow_prepare)
+        assert not window.close()
+        assert entered.wait(5)
+        progress = window.findChild(QProgressDialog)
+        assert progress is not None
+        progress.canceled.emit()
+        release.set()
+        wait_for(app, lambda: not pane.edit_saving and pane.edit_pending == 0)
+        assert window.isVisible() and pane.edit_dirty and window._close_after_save is None
+        assert not target.exists()
+
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+        assert window.close_tab(0)
+        app.processEvents()
+        assert window.isVisible()
+    finally:
+        release.set()
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for retired in window._retired:
+            retired.pool.shutdown(wait=True)
+            if retired.edit_controller is not None:
+                retired.edit_controller.wait()
+
+
 def test_document_navigation_shortcuts_preserve_shift_selection(monkeypatch):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
     app = QApplication.instance() or QApplication([])
@@ -401,10 +694,11 @@ def test_new_document_close_cancel_then_save(tmp_path, monkeypatch):
                 pane.edit_controller.wait()
 
 
-def test_long_line_end_and_fast_input_preserve_bytes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("length", [200_000, 1024 * 1024 + 17])
+def test_long_line_end_and_fast_input_preserve_bytes(tmp_path, monkeypatch, length):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
     path = tmp_path / "long.txt"
-    original = b"x" * (1024 * 1024 + 17)
+    original = b"x" * length
     path.write_bytes(original)
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
@@ -989,6 +1283,7 @@ def test_drop_on_modified_pane_opens_new_tab_without_discarding(tmp_path, monkey
     second.write_bytes(b"second")
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
+    monkeypatch.setattr(window, "_choose_open_mode", lambda: "read")
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
     window.show()
     try:
@@ -1023,6 +1318,7 @@ def test_drop_multiple_files_on_modified_pane_opens_tabs(tmp_path, monkeypatch):
         path.write_text(path.stem, encoding="utf-8")
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
+    monkeypatch.setattr(window, "_choose_open_mode", lambda: "read")
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
     window.show()
     try:
@@ -1397,6 +1693,16 @@ def test_edit_line_numbers_follow_viewport_without_moving_caret(tmp_path, monkey
         assert pane.edit_canvas.visible_line_labels()[:3] == ("101", "102", "103")
         assert pane.edit_canvas.caret == 0
         assert "1줄 1열" in pane.statusBar().currentMessage()
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+        top = pane.edit_canvas.page.lines[0].offsets[0]
+        pane._edit_select(top + 3, top + 3, pane.edit_canvas.page.revision)
+        wait_for(app, lambda: pane.edit_canvas.caret == top + 3)
+        observed = []
+        pane.edit_controller.updated.connect(lambda *args: observed.append(pane.edit_canvas.top_line))
+        QTest.keyClicks(pane.edit_canvas, "abc")
+        wait_for(app, lambda: pane.edit_pending == 0 and len(observed) == 3)
+        assert observed == [101, 101, 101]
+        wait_for(app, lambda: "101줄 7열" in pane.statusBar().currentMessage())
     finally:
         window.close()
         window._registration_pool.shutdown(wait=True)
@@ -1510,6 +1816,72 @@ def test_escape_key_does_not_insert_control_character(monkeypatch):
                 pane.edit_controller.wait()
 
 
+@pytest.mark.parametrize("editable", [False, True])
+def test_find_next_matches_case_option_and_confirms_wrap(tmp_path, monkeypatch, editable):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    path = tmp_path / "mixed.txt"
+    path.write_bytes(b"Alpha\nALPHA\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    prompts = []
+
+    def answer(*args):
+        prompts.append(args[2])
+        return [QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Ok][len(prompts) - 1]
+
+    monkeypatch.setattr(QMessageBox, "question", answer)
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.current_session() is not None and window.current_session().first_page)
+        pane = window.current_session()
+        if editable:
+            pane.begin_edit()
+            wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+
+        def match_end():
+            return pane.edit_canvas.caret if editable else pane._search_next
+
+        dialog = window.show_find_dialog()
+        assert dialog.match_case.isChecked()
+        dialog.find_edit.setText("alpha")
+        dialog.find_next_button.click()
+        wait_for(app, lambda: "검색 결과가 없습니다" in dialog.status_label.text())
+        assert not prompts
+        dialog.match_case.setChecked(False)
+        dialog.find_next_button.click()
+        wait_for(app, lambda: match_end() == 5)
+        dialog.find_next_button.click()
+        wait_for(app, lambda: match_end() == 11)
+        dialog.close()
+        window.find_next()
+        wait_for(app, lambda: len(prompts) == 1)
+        assert match_end() == 11
+        window.find_next()
+        wait_for(app, lambda: match_end() == 5 and len(prompts) == 2)
+        assert all("처음부터" in prompt for prompt in prompts)
+
+        dialog = window.show_find_dialog()
+        assert not dialog.match_case.isChecked()
+        dialog.select_all_button.click()
+        wait_for(app, lambda: "2개 일치" in dialog.status_label.text())
+        if editable:
+            copied = []
+            pane.edit_controller.copied.connect(copied.append)
+            pane._edit_command("copy", None)
+            wait_for(app, lambda: pane.edit_pending == 0)
+            assert copied == ["Alpha\nALPHA"]
+    finally:
+        if window._find_dialog is not None:
+            window._find_dialog.close()
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
 def test_find_replace_dialog_select_all_and_replace_operations(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
@@ -1576,3 +1948,134 @@ def test_find_replace_dialog_select_all_and_replace_operations(tmp_path, monkeyp
             pane.pool.shutdown(wait=True)
             if pane.edit_controller is not None:
                 pane.edit_controller.wait()
+
+
+def test_replace_jobs_do_not_overlap_and_report_cancellation(monkeypatch):
+    from gavi_desktop import app as app_module
+    from gavi_desktop.encoding import ExportProgress
+    from gavi_desktop.i18n import tr
+
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.new_document()
+        pane = window.tabs.currentWidget()
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        pane.edit_canvas.setFocus()
+        QTest.keyClicks(pane.edit_canvas, "foo foo foo")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 11)
+        document = pane.edit_controller._session.document
+        statuses = []
+        pane.search_status_changed.connect(statuses.append)
+
+        # Replace All cannot start while a single replace is still queued, so
+        # the single replace can never release Replace All's lock.
+        pane._edit_command("document_home", False)
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.caret == 0)
+        assert pane.replace_one("foo", "X")
+        assert not pane.replace_all("foo", "Z")
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_replacing)
+        assert document.read(0, 20) == b"X foo foo"
+
+        # A cancelled Replace All reports cancellation, not "no match".
+        control = ExportProgress()
+        control.cancel()
+        assert pane.replace_all("foo", "Z", control, None)
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_saving and not pane.edit_replacing)
+        assert statuses[-1] == tr("바꾸기를 취소했습니다.")
+        assert document.read(0, 20) == b"X foo foo"
+
+        # A replace whose look-ahead search is cancelled still publishes and reports it.
+        controller = pane.edit_controller
+        finished = []
+        controller.replace_finished.connect(lambda *args: finished.append(args))
+        controller._session.select(2, 5)
+        cancelled = threading.Event()
+        cancelled.set()
+        controller._submit(controller._replace_one, "foo", "Y", cancelled)
+        wait_for(app, lambda: bool(finished))
+        assert finished[-1] == (1, None, None)
+        assert document.read(0, 20) == b"X Y foo"
+
+        # Table view: the warning comes first and no progress dialog is created.
+        def no_progress(*args):
+            raise AssertionError("progress dialog created")
+
+        monkeypatch.setattr(app_module, "QProgressDialog", no_progress)
+        warnings.clear()
+        pane.csv_view = object()
+        try:
+            assert not window.replace_all_current("foo", "Z")
+        finally:
+            pane.csv_view = None
+        assert len(warnings) == 1
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()
+
+
+def test_double_click_detaches_unsaved_new_document_and_rebinds_window_signals(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    target = tmp_path / "detached-unsaved.txt"
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.resize(1000, 700)
+    window.show()
+    try:
+        unsaved = window.new_document()
+        wait_for(app, lambda: unsaved.edit_pending == 0 and unsaved.edit_canvas.isEnabled())
+        QTest.keyClicks(unsaved.edit_canvas, "unsaved")
+        wait_for(app, lambda: unsaved.edit_pending == 0 and unsaved.edit_dirty)
+        assert window.tabs.tabText(0).endswith(" *")
+
+        other = window.new_document()
+        wait_for(app, lambda: other.edit_pending == 0 and other.edit_canvas.isEnabled())
+
+        bar = window.tabs.tabBar()
+        QTest.mouseDClick(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, bar.tabRect(0).center())
+        app.processEvents()
+
+        others = [editor for editor in window.workspace.windows if editor is not window]
+        assert len(others) == 1
+        detached = others[0]
+        assert [window.tabs.widget(i) for i in range(window.tabs.count())] == [other]
+        assert [detached.tabs.widget(i) for i in range(detached.tabs.count())] == [unsaved]
+        assert unsaved.edit_dirty and detached.tabs.tabText(0).endswith(" *")
+
+        # Close the original window first; the detached unsaved tab must keep working cleanly.
+        assert window.close()
+        window._registration_pool.shutdown(wait=True)
+
+        QTest.keyClicks(unsaved.edit_canvas, "!")
+        wait_for(app, lambda: unsaved.edit_pending == 0 and unsaved.edit_dirty)
+        monkeypatch.setattr("gavi_desktop.app.QFileDialog.getSaveFileName", lambda *args: (str(target), ""))
+        assert detached.save_current(True)
+        wait_for(app, lambda: unsaved.edit_pending == 0 and not unsaved.edit_dirty)
+        assert target.read_bytes() == b"unsaved!"
+        assert detached.tabs.tabText(0) == target.name
+        assert detached.tabs.tabToolTip(0) == str(target.resolve())
+
+        # Save-on-close uses edit_close_ready, which must now close the tab in the detached window.
+        QTest.keyClicks(unsaved.edit_canvas, "?")
+        wait_for(app, lambda: unsaved.edit_pending == 0 and unsaved.edit_dirty)
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Save)
+        assert not detached.close_tab(0)
+        wait_for(app, lambda: detached.tabs.count() == 0)
+        assert target.read_bytes() == b"unsaved!?"
+    finally:
+        for editor in list(window.workspace.windows) + [window]:
+            editor.close()
+            editor._registration_pool.shutdown(wait=True)
+            for pane in editor._retired:
+                pane.pool.shutdown(wait=True)
+                if pane.edit_controller is not None:
+                    pane.edit_controller.wait()

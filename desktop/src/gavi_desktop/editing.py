@@ -156,6 +156,7 @@ class EditingSession:
 
     def __init__(self, document, start_offset=0):
         self.document = document
+        self.last_replacement = None
         self.start_offset = start_offset
         self.selection = Selection(start_offset, start_offset)
         self._undo = []
@@ -224,10 +225,11 @@ class EditingSession:
         before = self.selection
         if start == end and not text:
             return
+        revision = getattr(self.document, "revision", None)
         if len(text) <= MAX_READ // 4:
             data = text.encode("utf-8", errors="strict")
             self.document.replace(start, end - start, data)
-            self._record_replacement(before, start + len(data))
+            self._record_replacement(before, start + len(data), start, revision)
         else:
             committed = False
             directory = None
@@ -241,7 +243,7 @@ class EditingSession:
                             length += len(data)
                             stream.write(data)
                     self.document.replace_range_from_file(start, end - start, path, self.document.revision)
-                    self._record_replacement(before, start + length)
+                    self._record_replacement(before, start + length, start, revision)
                     committed = True
             except OSError as exc:
                 if not committed:
@@ -249,7 +251,9 @@ class EditingSession:
                 return tr("편집은 적용했지만 임시 파일을 정리하지 못했습니다: {path}: {error}", path=directory, error=error_text(exc))
         return None
 
-    def _record_replacement(self, before, position):
+    def _record_replacement(self, before, position, start, revision):
+        if revision is not None:
+            self.last_replacement = (revision, self.document.revision, start)
         self.selection = Selection(position, position)
         self._preferred_column = None
         self._undo.append((before, self.selection))
@@ -313,10 +317,7 @@ class EditingSession:
         old_selection = self.selection
         self.document.replace(start, end - start, inserted)
         position = start + len(preceding) + len(text.encode("utf-8"))
-        self.selection = Selection(position, position)
-        self._preferred_column = None
-        self._undo.append((old_selection, self.selection))
-        self._redo.clear()
+        self._record_replacement(old_selection, position, start, revision)
 
     def backspace(self):
         start, end = self.selection.bounds

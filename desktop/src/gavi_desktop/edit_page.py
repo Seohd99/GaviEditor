@@ -57,6 +57,12 @@ class EditPage:
     lines: tuple[EditLine, ...]
     next_offset: int
     at_end: bool
+    start_offset: int = 0
+    trailing_empty_unshown: bool = False
+    stable_start_revision: int | None = None
+    # (previous revision, start byte, size change) when exactly one
+    # replacement separates this page from the previously published one.
+    edit: tuple[int, int, int] | None = None
 
 
 def read_edit_page(document, offset, count, *, skip_bom=False):
@@ -131,6 +137,7 @@ def read_edit_page(document, offset, count, *, skip_bom=False):
             text = []
             offsets = [offset + index]
     at_end = offset + index == document.size
+    trailing_empty_unshown = at_end and raw.endswith((b"\r", b"\n")) and len(rows) >= count
     if len(rows) < count and (start != index or not rows or (at_end and raw.endswith((b"\r", b"\n")))):
         rows.append(EditLine("".join(text), tuple(offsets), not at_end))
-    return EditPage(revision, tuple(rows), offset + index, at_end)
+    return EditPage(revision, tuple(rows), offset + index, at_end, offset, trailing_empty_unshown)

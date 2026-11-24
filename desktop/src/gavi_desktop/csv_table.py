@@ -8,12 +8,14 @@ from PySide6.QtWidgets import (
     QAbstractItemDelegate,
     QAbstractItemView,
     QApplication,
+    QFrame,
     QTableView,
 )
 
 from .csv_records import MAX_PAGE_ROWS, MAX_RECORD, Field, Record
 from .font_settings import current_font, font_settings
 from .i18n import error_text, tr
+from .wheel import HorizontalWheel
 
 MAX_CACHE_ROWS = 128
 MAX_CACHE_BYTES = 2 * 1024 * 1024
@@ -108,11 +110,10 @@ class CsvTableModel(QAbstractTableModel):
         """Return complete cell text, or reject lossy display previews."""
         row = index.row()
         record = self.cache.get(row)
-        if record is None:
+        if record is None or row in self.stale:
+            # A stale row may hold pre-edit values or a shifted record.
             self._request(row)
             return None
-        if row in self.stale:
-            self._request(row)
         self.cache.move_to_end(row)
         if index.column() >= len(record.fields):
             return ""
@@ -252,10 +253,15 @@ class CsvTableView(QTableView):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.setObjectName("csvTable")
+        self.setFrameShape(QFrame.Shape.NoFrame)
         self.setCursor(Qt.CursorShape.ArrowCursor)
         self.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerItem)
+        self.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.verticalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.pending_lines = 0
         self._wheel_remainder = 0.0
+        self._horizontal_wheel = HorizontalWheel()
         self._style_row_height = self.verticalHeader().defaultSectionSize()
         self.apply_font(current_font())
 
@@ -284,6 +290,12 @@ class CsvTableView(QTableView):
 
     def wheelEvent(self, event):
         if font_settings().handle_wheel(event):
+            return
+        # Per-item mode moves whole columns, like Qt's own horizontal wheel.
+        bar = self.horizontalScrollBar()
+        per_item = self.horizontalScrollMode() == QAbstractItemView.ScrollMode.ScrollPerItem
+        pixel_unit = self.horizontalHeader().defaultSectionSize() if per_item else 1
+        if self._horizontal_wheel.handle(event, bar, bar.singleStep(), pixel_unit):
             return
         pixels = event.pixelDelta().y()
         angle = event.angleDelta().y()

@@ -32,6 +32,17 @@ class UiTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
+        # Keep the fake engine scoped to this class so later real-engine tests see the original.
+        missing = object()
+        previous = sys.modules.get("gavi_core", missing)
+
+        def restore_core():
+            if previous is missing:
+                sys.modules.pop("gavi_core", None)
+            else:
+                sys.modules["gavi_core"] = previous
+
+        cls.addClassCleanup(restore_core)
         sys.modules["gavi_core"] = types.SimpleNamespace(FileReader=Reader)
 
     def wait_for(self, predicate):
@@ -46,7 +57,7 @@ class UiTests(unittest.TestCase):
         self.assertEqual(Viewer._overlap_shift(('b', 'c', 'd'), ('a', 'b', 'c')), -1)
         self.assertIsNone(Viewer._overlap_shift(('a', 'b'), ('unrelated',)))
 
-    def test_scrollbar_visible_only_for_nonempty_file(self):
+    def test_scrollbar_hidden_when_file_fits_viewport(self):
         w = Window()
         try:
             w.show()
@@ -54,7 +65,7 @@ class UiTests(unittest.TestCase):
             self.assertFalse(w.viewer.verticalScrollBar().isVisible())
             w.open_file('example')
             self.wait_for(lambda: w.first_page)
-            self.assertTrue(w.viewer.verticalScrollBar().isVisible())
+            self.assertFalse(w.viewer.verticalScrollBar().isVisible())
             w.viewer.set_file_size(0)
             self.app.processEvents()
             self.assertFalse(w.viewer.verticalScrollBar().isVisible())
@@ -84,6 +95,12 @@ class UiTests(unittest.TestCase):
             w.close()
 
     def test_keyboard_home_end_and_scrollbar_seek(self):
+        class ManyLines(Reader):
+            def __init__(self, path):
+                self.data = b''.join(f'{i:04d}\n'.encode() for i in range(300))
+                self.size = len(self.data)
+
+        sys.modules['gavi_core'] = types.SimpleNamespace(FileReader=ManyLines)
         w = Window()
         try:
             w.show()
@@ -91,14 +108,15 @@ class UiTests(unittest.TestCase):
             w.open_file('example')
             self.wait_for(lambda: w.first_page)
             QTest.keyClick(w, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
-            self.wait_for(lambda: w.viewer.offset == 14)
+            self.wait_for(lambda: w.viewer.at_end and w.viewer.lines[-1] == '0299')
             QTest.keyClick(w, Qt.Key.Key_Home, Qt.KeyboardModifier.ControlModifier)
             self.wait_for(lambda: w.viewer.offset == 0)
             for value in (200000, 500000, 800000, 1000000):
                 w.viewer.verticalScrollBar().setValue(value)
-            self.wait_for(lambda: w.viewer.offset == 14)
+            self.wait_for(lambda: w.viewer.at_end and w.viewer.lines[-1] == '0299')
         finally:
             w.close()
+            sys.modules['gavi_core'] = types.SimpleNamespace(FileReader=Reader)
 
     def test_rapid_seek_coalesces_to_latest_without_parallel_reads(self):
         from gavi_desktop import app as app_module
@@ -139,6 +157,7 @@ class UiTests(unittest.TestCase):
         w = Window()
         try:
             w.viewer.set_file_size(1000)
+            w.viewer.show_page(Page(0, ('line',), 500, False))
             bar = w.viewer.verticalScrollBar()
             bar.setSliderDown(True)
             bar.setValue(500000)

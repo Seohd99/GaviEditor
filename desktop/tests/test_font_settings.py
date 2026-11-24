@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+import pytest
+
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from gavi_desktop import font_settings as fs
@@ -22,6 +24,13 @@ def write_config(text):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
     return path
+
+
+@pytest.fixture
+def installed_family(monkeypatch):
+    family = "Gavi Test Family"
+    monkeypatch.setattr(fs.QFontDatabase, "families", lambda: [family])
+    return family
 
 
 def test_single_notch_steps_once_in_each_direction():
@@ -68,21 +77,33 @@ def test_direction_change_and_idle_discard_partial_input():
     assert zoom.feed(60, 0, 3.0) == 0
 
 
-def test_missing_settings_use_previous_default_font():
+def test_missing_settings_use_malgun_gothic_default():
     app()
     settings = fs.FontSettings()
     expected = fs.default_font()
     assert settings.load_problems == ()
+    assert expected.family() == "Malgun Gothic"
     assert settings.font().family() == expected.family()
     assert settings.point_size() == expected.pointSize()
     assert not config_file().exists()
 
 
-def test_save_and_reload_all_supported_attributes():
+def test_existing_font_preference_remains_unchanged():
+    app()
+    write_config("[font]\nfont_family=Courier New\nfont_size=12\n"
+                 "font_weight=400\nfont_italic=false\n")
+    settings = fs.FontSettings()
+    assert settings.default().family() == "Malgun Gothic"
+    assert settings.font().family() == "Courier New"
+    assert settings.point_size() == 12
+    assert "font_family=Courier New" in config_file().read_text(encoding="utf-8")
+
+
+def test_save_and_reload_all_supported_attributes(installed_family):
     app()
     settings = fs.FontSettings()
     font = settings.font()
-    font.setFamily("Gavi Test Family")
+    font.setFamily(installed_family)
     font.setPointSize(17)
     font.setWeight(QFont.Weight.Bold)
     font.setItalic(True)
@@ -91,7 +112,7 @@ def test_save_and_reload_all_supported_attributes():
     restarted = fs.FontSettings()
     loaded = restarted.font()
     assert (loaded.family(), loaded.pointSize(), loaded.weight(), loaded.italic()) == (
-        "Gavi Test Family", 17, QFont.Weight.Bold, True)
+        installed_family, 17, QFont.Weight.Bold, True)
     text = config_file().read_text(encoding="utf-8")
     for key in ("font_family", "font_size", "font_weight", "font_italic"):
         assert key in text
@@ -107,13 +128,13 @@ def test_changes_are_saved_after_a_delay_not_per_step():
     assert fs.FontSettings().point_size() == fs.default_font().pointSize() + 2
 
 
-def test_invalid_values_fall_back_per_field():
+def test_invalid_values_fall_back_per_field(installed_family):
     app()
-    write_config("[font]\nfont_family=Gavi Test Family\nfont_size=abc\n"
+    write_config(f"[font]\nfont_family={installed_family}\nfont_size=abc\n"
                  "font_weight=heavy\nfont_italic=maybe\n")
     settings = fs.FontSettings()
     default = fs.default_font()
-    assert settings.font().family() == "Gavi Test Family"
+    assert settings.font().family() == installed_family
     assert settings.point_size() == default.pointSize()
     assert settings.font().weight() == default.weight()
     assert settings.font().italic() == default.italic()

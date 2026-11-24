@@ -22,8 +22,8 @@ from PySide6.QtWidgets import QApplication, QDialogButtonBox, QLineEdit, QMessag
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "gavi_desktop"
 CORE = Path(__file__).resolve().parents[2] / "core" / "src"
 HANGUL = re.compile("[\uac00-\ud7a3]")
-# Intentionally untranslated: sample glyphs shown in the font preview.
-ALLOWED_UNWRAPPED = {("font_dialog.py", "PREVIEW_TEXT")}
+# Intentionally untranslated: glyph samples for the preview and layout metrics.
+ALLOWED_UNWRAPPED = {("font_dialog.py", "PREVIEW_TEXT"), ("text_geometry.py", "_METRICS_SAMPLE")}
 
 
 def app():
@@ -154,6 +154,31 @@ def visible_texts(window):
     texts = [action.text() for action in window.findChildren(QAction) if action.text()]
     texts += [action.text() for action in window.menuBar().actions()]
     return texts
+
+
+@pytest.mark.parametrize(
+    ("language", "menu_text", "about_text"),
+    [
+        ("ko", "gaviEditor 정보", "gaviEditor\n대용량 텍스트 편집기"),
+        ("en", "About gaviEditor", "gaviEditor\nLarge text editor"),
+    ],
+)
+def test_product_name_in_window_and_about(language, menu_text, about_text, monkeypatch):
+    app()
+    from gavi_desktop.app import EditorWindow
+
+    i18n.set_language(language)
+    dialogs = []
+    monkeypatch.setattr(QMessageBox, "about", lambda *args: dialogs.append(args[1:]))
+    window = EditorWindow()
+    try:
+        assert window.windowTitle() == "gaviEditor"
+        assert menu_text in visible_texts(window)
+        window.show_about()
+        assert dialogs == [("gaviEditor", about_text)]
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
 
 
 def test_english_mode_builds_english_menus_and_status(tmp_path):

@@ -112,16 +112,24 @@ class PerformanceOverlay(QWidget):
         self.monitor = monitor
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        self.setStyleSheet("PerformanceOverlay { background: rgba(20, 20, 20, 220); }"
-                           "QLabel { color: white; font-family: monospace; }")
+        self._apply_style("rgba(20, 20, 20, 220)", "rgba(255, 255, 255, 32)", "white")
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setContentsMargins(10, 8, 10, 8)
         self.label = QLabel(self)
         layout.addWidget(self.label)
         self.timer = QTimer(self)
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.refresh)
         self.hide()
+
+    def _apply_style(self, bg, border, text):
+        self.setStyleSheet(
+            f"PerformanceOverlay {{ background: {bg}; border: 1px solid {border}; border-radius: 7px; }}"
+            f"QLabel {{ color: {text}; font-family: 'Cascadia Mono', 'Consolas', monospace; }}"
+        )
+
+    def apply_theme(self, theme):
+        self._apply_style(theme.hud_bg, theme.hud_border, theme.hud_text)
 
     def set_enabled(self, enabled):
         self.monitor.set_enabled(enabled)

@@ -5,21 +5,37 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QObject, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QEvent,
+    QMargins,
+    QObject,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
+    QColor,
     QIcon,
     QKeySequence,
     QPainter,
     QPalette,
+    QPen,
     QPixmap,
     QRegion,
     QStaticText,
+    QTextLayout,
 )
 from PySide6.QtWidgets import (
     QAbstractScrollArea,
     QApplication,
+    QCheckBox,
     QFileDialog,
     QFrame,
     QInputDialog,
@@ -27,25 +43,47 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressDialog,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
+    QToolBar,
     QVBoxLayout,
     QWidget,
 )
 
 from .documents import DocumentRegistry, RegistrationDeferred
-from .font_settings import current_font, font_settings
+from .font_settings import TAB_WIDTHS, current_font, current_theme, font_settings
 from .i18n import LANGUAGES, N_, RESTART_NOTICE, error_text, tr
 from .i18n import language as ui_language
+from .match_marks import MarkLayouts, paint_marks
 from .model import (
+    MAX_READ,
     CachedReader,
     Page,
     ScrollCancelled,
     build_index,
+    checked_read,
     move_lines,
     read_viewport,
 )
 from .performance import PerformanceMonitor, PerformanceOverlay
+from .syntax import MAX_COLOURED_LINE, language_for_path
+from .text_geometry import (
+    TEXT_TOP_MARGIN,
+    font_line_height,
+    tab_text_option,
+    text_advance,
+)
+from .theme import (
+    THEME_LABELS,
+    THEME_ORDER,
+    TabCloseProxyStyle,
+    apply_application_theme,
+    apply_window_chrome,
+    get_theme,
+    toolbar_icon,
+)
+from .wheel import HorizontalWheel
 
 SCROLL_MAX = 1_000_000
 _ORIGINAL_GET_TEXT = QInputDialog.getText
@@ -82,6 +120,67 @@ def _size_text(size):
 def _newline_text(value):
     """Status text for a newline kind ("LF", "CRLF", "CR" or an N_ label)."""
     return tr("줄바꿈 {newline}", newline=tr(value)) if value else tr("줄바꿈 미확인")
+
+
+def _index_newline(kinds, complete):
+    """(label, final) for the line-ending kinds an index pass has found so far.
+
+    Kinds only accumulate during one pass, so two of them are already final
+    ("혼합"). A single kind stays provisional until the pass read the whole
+    file; nothing found yet returns a None label (keep "줄바꿈 확인 중").
+    """
+    if len(kinds) > 1:
+        return N_("혼합"), True
+    if not kinds:
+        return (N_("없음"), True) if complete else (None, False)
+    return next(iter(kinds)), complete
+
+
+def _two_stage_progress(conversion_control, edit_control):
+    """Progress out of 1000: text conversion fills the first half, the edit engine the second."""
+    if edit_control.total:
+        return 500 + edit_control.done * 500 // edit_control.total
+    return conversion_control.done * 500 // max(1, conversion_control.total)
+
+
+def _run_with_progress(parent, label, finished, start, controls, value):
+    """Show a cancellable progress dialog for a background job.
+
+    ``start()`` begins the job and returns False when it is refused; the job
+    then reports nothing. Otherwise ``finished`` (the job's own signal, with
+    any arguments) closes the dialog, even when it fires before ``start()``
+    returns. ``value()`` (0..1000) is polled every 100 ms and Cancel calls
+    each control's ``cancel()``.
+    """
+    progress = QProgressDialog(label, tr("취소"), 0, 1000, parent)
+    progress.setWindowModality(Qt.WindowModality.NonModal)
+    progress.setAutoClose(False)
+    progress.setAutoReset(False)
+    progress.setMinimumDuration(250)
+    for control in controls:
+        progress.canceled.connect(control.cancel)
+    timer = QTimer(progress)
+    timer.setInterval(100)
+    timer.timeout.connect(lambda: progress.setValue(min(1000, value())))
+    done = False
+
+    def close(*_args):
+        nonlocal done
+        done = True
+        timer.stop()
+        finished.disconnect(close)
+        progress.close()
+        progress.deleteLater()
+
+    finished.connect(close)
+    if not start():
+        if not done:
+            finished.disconnect(close)
+            progress.deleteLater()
+        return False
+    if not done:
+        timer.start()
+    return True
 
 
 def file_reader(path, monitor=None):
@@ -124,6 +223,9 @@ class Bridge(QObject):
     line_ready = Signal(int, int, object, object)
     view_newline = Signal(int, object, bool)
     boundary_progress = Signal(int, object)
+    syntax_ready = Signal(int, object, object)
+    edit_syntax_ready = Signal(int, object, object)
+    markdown_ready = Signal(int, int, object, object)
 
 
 class Viewer(QAbstractScrollArea):
@@ -131,10 +233,19 @@ class Viewer(QAbstractScrollArea):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setFont(current_font())
+        self._theme = None
         self.lines = ()
+        self.line_starts = ()
+        self._syntax = None
+        self._syntax_formats = None
+        self._color_layouts = OrderedDict()
         self.offset = 0
         self.next_offset = 0
         self.size = 0
+        self._first_offset = 0
+        self._full_line_count = None
+        self._syncing_vertical = False
+        self._visible_rows = None
         self.truncated = False
         self.boundary_uncertain = False
         self.at_end = False
@@ -144,9 +255,13 @@ class Viewer(QAbstractScrollArea):
         self.on_wheel = lambda lines: None
         self.on_release = lambda: None
         self.wheel_remainder = 0.0
+        self._horizontal_wheel = HorizontalWheel()
         self.monitor = None
         self._last_paint = None
         self._metrics = self.fontMetrics()
+        self.tab_width = font_settings().tab_width()
+        self._tab_option = tab_text_option(self, self.tab_width)
+        self._marks = MarkLayouts(self)
         self._layouts = OrderedDict()
         self._number_layouts = OrderedDict()
         self._gutter_cache = None
@@ -154,6 +269,7 @@ class Viewer(QAbstractScrollArea):
         self._long_widths = {}
         self._pending_scroll = None
         self.highlight_pattern = ""
+        self.highlight_case_sensitive = True
         self.show_line_numbers = font_settings().line_numbers()
         self.viewport().setMouseTracking(True)
         self.viewport().setCursor(Qt.CursorShape.IBeamCursor)
@@ -164,7 +280,7 @@ class Viewer(QAbstractScrollArea):
         self.horizontalScrollBar().valueChanged.connect(self.viewport().update)
 
     def _scroll(self, value):
-        if self.size:
+        if self.size and not self._syncing_vertical:
             self.on_seek(value * self.size // SCROLL_MAX)
 
     def _released(self):
@@ -178,15 +294,27 @@ class Viewer(QAbstractScrollArea):
             bar.setValue(value)
             bar.blockSignals(previous)
 
-    def set_file_size(self, size):
+    def set_file_size(self, size, first_offset=0):
         bar = self.verticalScrollBar()
         self.size = 0
         bar.setRange(0, 0)
         self.size = size
-        if size:
-            bar.setRange(0, SCROLL_MAX)
+        self._first_offset = first_offset
+        self._full_line_count = None
         if not size:
             self.horizontalScrollBar().setRange(0, 0)
+
+    def _sync_vertical_range(self):
+        if self._syncing_vertical:
+            return
+        rows = max(1, self.viewport().height() // self.line_height())
+        fits = self._full_line_count is not None and self._full_line_count <= rows
+        bar = self.verticalScrollBar()
+        self._syncing_vertical = True
+        try:
+            bar.setRange(0, SCROLL_MAX if self.size and not fits else 0)
+        finally:
+            self._syncing_vertical = False
 
     def scrollContentsBy(self, dx, dy):
         # The bars select document positions, not pixel offsets in this widget.
@@ -196,18 +324,30 @@ class Viewer(QAbstractScrollArea):
     def show_page(self, page):
         self.boundary_uncertain = getattr(page, "boundary_uncertain", False)
         old_lines, old_truncated = self.lines, self.truncated
+        old_starts = self.line_starts
         old_horizontal = self.horizontalScrollBar().value()
         old_origin = self.text_origin()
         old_top_line = self.top_line
         if page.offset != self.offset:
             self.top_line = None
         self.lines, self.offset = page.lines, page.offset
+        self.line_starts = getattr(page, "line_starts", ())
         self.next_offset, self.truncated = page.next_offset, page.truncated
         self.at_end = page.at_end
+        if page.offset == self._first_offset:
+            self._full_line_count = (len(page.lines) if page.next_offset == self.size and not page.truncated else None)
+        self._sync_vertical_range()
         self.sync_scrollbar()
         self._update_horizontal_range()
-        shift = self._overlap_shift(old_lines, self.lines)
-        height = self._metrics.height()
+        if self._syntax is not None:
+            # Equal text at another offset can have other colours, so reuse
+            # pixels only for lines at the same byte positions.
+            shift = self._position_shift(old_starts, self.line_starts)
+            if shift is not None and not self._same_shifted(old_lines, self.lines, shift):
+                shift = None
+        else:
+            shift = self._overlap_shift(old_lines, self.lines)
+        height = self.line_height()
         if (shift is not None and shift != 0 and not old_truncated and not page.truncated
                 and old_horizontal == self.horizontalScrollBar().value()
                 and old_origin == self.text_origin()
@@ -219,6 +359,9 @@ class Viewer(QAbstractScrollArea):
                 self.viewport().update(QRect(0, 0, gutter, self.viewport().height()))
         else:
             self.viewport().update()
+
+    def line_height(self):
+        return font_line_height(self)
 
     def text_origin(self):
         if not self.show_line_numbers:
@@ -237,12 +380,40 @@ class Viewer(QAbstractScrollArea):
         self.viewport().update()
         return True
 
-    def set_highlight_pattern(self, pattern):
+    def set_tab_width(self, width):
+        """Change tab stops; refresh_layout() updates the scroll range."""
+        if width == self.tab_width:
+            return False
+        self.tab_width = width
+        self._tab_option = tab_text_option(self, width)
+        self._clear_text_caches()
+        self.viewport().update()
+        return True
+
+    def _clear_text_caches(self):
+        self._layouts.clear()
+        self._color_layouts.clear()
+        self._widths.clear()
+        self._long_widths = {}
+        self._marks.clear()
+
+    def set_highlight_pattern(self, pattern, *, case_sensitive=True):
         pattern = pattern or ""
-        if self.highlight_pattern == pattern:
+        if (self.highlight_pattern, self.highlight_case_sensitive) == (pattern, case_sensitive):
             return
         self.highlight_pattern = pattern
+        self.highlight_case_sensitive = case_sensitive
+        if not pattern:
+            self._marks.clear()
         self.viewport().update()
+
+    def apply_theme(self, theme):
+        if self._theme is not theme:
+            self._theme = theme
+            self._gutter_cache = None
+            self._syntax_formats = None
+            self._color_layouts.clear()
+            self.viewport().update()
 
     def set_top_line(self, line):
         if self.top_line == line:
@@ -268,6 +439,7 @@ class Viewer(QAbstractScrollArea):
             self._pending_scroll = (self.horizontalScrollBar().value(), max(1, self._metrics.horizontalAdvance("0")))
         self.setFont(font)
         self.wheel_remainder = 0.0
+        self._horizontal_wheel.reset()
         self.viewport().update()
         return True
 
@@ -284,18 +456,20 @@ class Viewer(QAbstractScrollArea):
 
     def _gutter_pixmap(self, origin):
         width = origin - 8
-        height = self.viewport().height()
+        vp_height = self.viewport().height()
         ratio = self.devicePixelRatioF()
-        key = (self.top_line, len(self.lines), width, height, ratio, self.font().toString(),
-               self.palette().alternateBase().color().rgba(), self.palette().mid().color().rgba())
+        border_rgba = self._theme.gutter_border_color.rgba() if self._theme is not None else None
+        key = (self.top_line, len(self.lines), width, vp_height, ratio, self.font().toString(),
+               self.palette().alternateBase().color().rgba(), self.palette().mid().color().rgba(), border_rgba)
         if self._gutter_cache is not None and self._gutter_cache[0] == key:
             return self._gutter_cache[1]
-        pixmap = QPixmap(max(1, round(width * ratio)), max(1, round(height * ratio)))
+        pixmap = QPixmap(max(1, round(width * ratio)), max(1, round(vp_height * ratio)))
         pixmap.setDevicePixelRatio(ratio)
         pixmap.fill(self.palette().alternateBase().color())
         painter = QPainter(pixmap)
         painter.setFont(self.font())
         painter.setPen(self.palette().mid().color())
+        height = self.line_height()
         for i, label in enumerate(self.visible_line_labels()):
             layout = self._number_layouts.get(label)
             if layout is None:
@@ -305,10 +479,42 @@ class Viewer(QAbstractScrollArea):
                 if len(self._number_layouts) > 512:
                     self._number_layouts.popitem(last=False)
             self._number_layouts.move_to_end(label)
-            painter.drawStaticText(origin - 16 - self._metrics.horizontalAdvance(label), i * self._metrics.height(), layout)
+            painter.drawStaticText(origin - 16 - self._metrics.horizontalAdvance(label),
+                                   i * height + TEXT_TOP_MARGIN, layout)
+        if self._theme is not None and width > 0:
+            painter.setPen(self._theme.gutter_border_color)
+            painter.drawLine(width - 1, 0, width - 1, vp_height)
         painter.end()
         self._gutter_cache = (key, pixmap)
         return pixmap
+
+    @staticmethod
+    def _same_shifted(old, new, shift):
+        if shift > 0:
+            return old[shift:] == new[:len(old) - shift]
+        return new[-shift:] == old[:len(new) + shift]
+
+    @classmethod
+    def _position_shift(cls, old, new):
+        """Rows the page moved, from line byte offsets; None if unrelated."""
+        if not old or len(old) != len(new) or old[0] == new[0]:
+            return None
+        if new[0] in old:
+            shift = old.index(new[0])
+        elif old[0] in new:
+            shift = -new.index(old[0])
+        else:
+            return None
+        return shift if cls._same_shifted(old, new, shift) else None
+
+    def set_syntax(self, spans):
+        """Colour lines with ``spans`` (a SyntaxSpans), or None for plain text."""
+        if spans is self._syntax:
+            return
+        self._syntax = spans
+        self._syntax_formats = None
+        self._color_layouts.clear()
+        self.viewport().update()
 
     @staticmethod
     def _overlap_shift(old, new):
@@ -327,12 +533,12 @@ class Viewer(QAbstractScrollArea):
             # lines on screen so a re-read of the same page reuses them.
             width = self._long_widths.get(line)
             if width is None:
-                width = self._metrics.horizontalAdvance(line)
+                width = text_advance(self._metrics, line, self._tab_option)
                 self._long_widths = {key: value for key, value in self._long_widths.items() if key in self.lines}
                 self._long_widths[line] = width
             return width
         if line not in self._widths:
-            self._widths[line] = self._metrics.horizontalAdvance(line)
+            self._widths[line] = text_advance(self._metrics, line, self._tab_option)
             if len(self._widths) > 512:
                 self._widths.popitem(last=False)
         self._widths.move_to_end(line)
@@ -342,20 +548,69 @@ class Viewer(QAbstractScrollArea):
         super().changeEvent(event)
         if event.type() == QEvent.Type.FontChange and hasattr(self, '_layouts'):
             self._metrics = self.fontMetrics()
-            self._layouts.clear()
+            self._tab_option = tab_text_option(self, self.tab_width)
             self._number_layouts.clear()
             self._gutter_cache = None
-            self._widths.clear()
-            self._long_widths = {}
+            self._clear_text_caches()
 
-    def _draw_line(self, painter, x, y, line):
+    def _coloured_layout(self, line, start):
+        key = (start, line)
+        layout = self._color_layouts.get(key)
+        if layout is None:
+            ranges = self._syntax.line_ranges(start, line)
+            if not ranges:
+                return None
+            if self._syntax_formats is None:
+                from .syntax import syntax_formats
+
+                self._syntax_formats = syntax_formats(self._theme)
+            formats = []
+            for left, length, kind in ranges:
+                item = QTextLayout.FormatRange()
+                item.start, item.length, item.format = left, length, self._syntax_formats[kind]
+                formats.append(item)
+            layout = QTextLayout(line, self.font())
+            layout.setTextOption(self._tab_option)
+            layout.setFormats(formats)
+            layout.beginLayout()
+            text_line = layout.createLine()
+            if text_line.isValid():
+                text_line.setLineWidth(1_000_000_000)
+            layout.endLayout()
+            self._color_layouts[key] = layout
+            if len(self._color_layouts) > 512:
+                self._color_layouts.popitem(last=False)
+        else:
+            self._color_layouts.move_to_end(key)
+        return layout
+
+    def _syntax_layout(self, line, start):
+        if self._syntax is None or start is None or not line or len(line) > MAX_COLOURED_LINE:
+            return None
+        return self._coloured_layout(line, start)
+
+    def _draw_line(self, painter, x, y, line, start=None):
+        y += TEXT_TOP_MARGIN
+        layout = self._syntax_layout(line, start)
+        if layout is not None:
+            layout.draw(painter, QPointF(x, y))
+            return
         if len(line) > 4096:
-            painter.drawText(x, y + self._metrics.ascent(), line)
+            if "\t" in line:
+                painter.drawText(QRectF(x, y, self._line_width(line) + 1, self.line_height()), line, self._tab_option)
+            else:
+                # The painter starts with the widget's left-to-right direction;
+                # take the paragraph direction the other paths and the marks use.
+                direction = painter.layoutDirection()
+                painter.setLayoutDirection(self._tab_option.textDirection())
+                painter.drawText(x, y + self._metrics.ascent(), line)
+                painter.setLayoutDirection(direction)
             return
         layout = self._layouts.get(line)
         if layout is None:
             layout = QStaticText(line)
             layout.setTextFormat(Qt.TextFormat.PlainText)
+            layout.setTextOption(self._tab_option)
             self._layouts[line] = layout
             if len(self._layouts) > 512:
                 self._layouts.popitem(last=False)
@@ -374,14 +629,15 @@ class Viewer(QAbstractScrollArea):
         painter.setPen(self.palette().text().color())
         painter.setFont(self.font())
         metrics = self._metrics
+        height = self.line_height()
         origin = self.text_origin()
         gutter = origin - 8
         gutter_rect = QRect(0, 0, gutter, self.viewport().height())
         text_rect = QRect(gutter, 0, max(0, self.viewport().width() - gutter), self.viewport().height())
         gutter_dirty = event.region().intersected(QRegion(gutter_rect)).boundingRect()
         text_dirty = event.region().intersected(QRegion(text_rect)).boundingRect()
-        first = max(0, text_dirty.top() // metrics.height()) if not text_dirty.isEmpty() else 0
-        last = min(len(self.lines), text_dirty.bottom() // metrics.height() + 1) if not text_dirty.isEmpty() else 0
+        first = max(0, text_dirty.top() // height) if not text_dirty.isEmpty() else 0
+        last = min(len(self.lines), text_dirty.bottom() // height + 1) if not text_dirty.isEmpty() else 0
         render_started = time.perf_counter() if measured else 0
         if not gutter_dirty.isEmpty():
             painter.drawPixmap(0, 0, self._gutter_pixmap(origin))
@@ -389,25 +645,34 @@ class Viewer(QAbstractScrollArea):
         painter.setClipRect(text_rect, Qt.ClipOperation.IntersectClip)
         painter.setPen(self.palette().text().color())
         x = origin - self.horizontalScrollBar().value()
-        if self.highlight_pattern:
-            from .edit_canvas import EditCanvas
+        finder = self._marks.finder(self.highlight_pattern, self.highlight_case_sensitive)
+        if finder is not None:
+            theme = self._theme
+            match_brush = theme.match_bg_color if theme is not None else self.palette().highlight()
+            match_border = theme.match_border_color if theme is not None else None
+            # Marks are searched only under the painted columns (line coordinates).
+            mark_left, mark_right = text_dirty.left() - x, text_dirty.right() + 1 - x
+            font = self.font()
+        starts = self.line_starts if self._syntax is not None else ()
         for i in range(first, last):
-            y = i * metrics.height()
-            if self.highlight_pattern:
-                for start_char, end_char in EditCanvas._match_spans(self.lines[i], self.highlight_pattern):
-                    left = x + metrics.horizontalAdvance(self.lines[i][:start_char])
-                    right = x + metrics.horizontalAdvance(self.lines[i][:end_char])
-                    painter.fillRect(QRect(left, y, max(2, right - left), metrics.height()),
-                                     self.palette().highlight())
-            self._draw_line(painter, x, y, self.lines[i])
+            y = i * height
+            line = self.lines[i]
+            start = starts[i] if i < len(starts) else None
+            if finder is not None:
+                spans = self._marks.spans(line, finder, mark_left, mark_right, font, self._tab_option,
+                                          self._syntax_layout(line, start))
+                if spans:
+                    paint_marks(painter, spans, x, y, height, match_brush, match_border, minimum=2)
+                    painter.setPen(self.palette().text().color())
+            self._draw_line(painter, x, y, line, start)
         painter.restore()
         if measured:
             self.monitor.record('render_ms', (time.perf_counter() - render_started) * 1000)
             self.monitor.record('lines', max(0, last - first))
         if self.lines:
             self.painted.emit()
-        if self.truncated and len(self.lines) * metrics.height() < self.viewport().height():
-            painter.drawText(origin, (len(self.lines) + 1) * metrics.height(), tr("… (긴 줄 일부)"))
+        if self.truncated and len(self.lines) * height < self.viewport().height():
+            painter.drawText(origin, len(self.lines) * height + TEXT_TOP_MARGIN + metrics.ascent(), tr("… (긴 줄 일부)"))
         painter.end()
         if measured:
             self.monitor.record('paint_ms', (time.perf_counter() - started) * 1000)
@@ -415,7 +680,11 @@ class Viewer(QAbstractScrollArea):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if self.size:
+        rows = max(1, self.viewport().height() // self.line_height())
+        changed = rows != self._visible_rows
+        self._visible_rows = rows
+        self._sync_vertical_range()
+        if self.size and changed:
             self.on_resize()
 
     def _update_cursor(self, x):
@@ -446,10 +715,12 @@ class Viewer(QAbstractScrollArea):
                 self.monitor.record('wheel_ms', (time.perf_counter() - started) * 1000)
 
     def _handle_wheel(self, event):
+        if self._horizontal_wheel.handle(event, self.horizontalScrollBar(), self.line_height()):
+            return
         pixels = event.pixelDelta().y()
         angle = event.angleDelta().y()
         if pixels:
-            self.wheel_remainder -= pixels / max(1, self.fontMetrics().height())
+            self.wheel_remainder -= pixels / self.line_height()
         elif angle:
             self.wheel_remainder -= angle * max(1, QApplication.wheelScrollLines()) / 120
         else:
@@ -464,15 +735,17 @@ class Viewer(QAbstractScrollArea):
 
 class Window(QMainWindow):
     open_failed = Signal()
+    file_opened = Signal()
     modified_changed = Signal(bool)
     edit_saved = Signal(object, object)
     edit_exported = Signal(object, object)
     edit_replaced = Signal(int, object, object)
     edit_close_ready = Signal()
     search_status_changed = Signal(str)
+    view_mode_changed = Signal()
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Gavi Editor")
+        self.setWindowTitle("gaviEditor")
         self.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
         self.setAcceptDrops(True)
         self.resize(1000, 700)
@@ -504,6 +777,9 @@ class Window(QMainWindow):
         self.bridge.line_ready.connect(self._read_line_ready)
         self.bridge.view_newline.connect(self._view_newline_ready)
         self.bridge.boundary_progress.connect(self._boundary_index_progress)
+        self.bridge.syntax_ready.connect(self._syntax_ready)
+        self.bridge.markdown_ready.connect(self._markdown_ready)
+        self.bridge.edit_syntax_ready.connect(self._edit_syntax_ready)
         self.pool = TrackedExecutor(max_workers=3, thread_name_prefix="gavi")
         self.generation = 0
         self.request = 0
@@ -511,6 +787,8 @@ class Window(QMainWindow):
         self._search_cancel = threading.Event()
         self._search_request = 0
         self._search_text = ""
+        self._search_case_sensitive = True
+        self._search_start = 0
         self._search_next = None
         self._search_status = None
         self._read_line_cancel = threading.Event()
@@ -522,12 +800,32 @@ class Window(QMainWindow):
         self._read_line_timer.setInterval(150)
         self._read_line_timer.timeout.connect(self._start_read_line)
         self._view_newline_stop = threading.Event()
+        # (label, final) last shown for the read view of this reader.
+        self._view_newline_value = None
         self._view_newline_label = QLabel(tr("줄바꿈 확인 중"), self)
+        self._view_newline_label.setObjectName("statusChip")
         self.statusBar().addPermanentWidget(self._view_newline_label)
         self._boundary_label = QLabel(tr("문자 경계 미확인"), self)
+        self._boundary_label.setObjectName("statusWarningChip")
         self._boundary_label.setToolTip(tr("긴 줄에서 문자 경계를 확정하지 못해 일부 문자가 다르게 보일 수 있습니다."))
         self._boundary_label.hide()
         self.statusBar().addPermanentWidget(self._boundary_label)
+        self._syntax_label = QLabel(self)
+        self._syntax_label.setObjectName("statusChip")
+        self._syntax_label.hide()
+        self.statusBar().addPermanentWidget(self._syntax_label)
+        self._syntax_language = None
+        self._syntax_control = None
+        self._markdown_view = None
+        self._markdown_pending = False
+        self._markdown_request = 0
+        # Edit mode colours: spans shown now, spans of a revision not yet
+        # displayed, one job at a time, and recent single edits to follow.
+        self._edit_syntax = None
+        self._edit_syntax_next = None
+        self._edit_syntax_running = False
+        self._edit_history = OrderedDict()
+        self._edit_seen = OrderedDict()
         self.path = None
         self.reader = None
         self.pending_read = None
@@ -549,6 +847,7 @@ class Window(QMainWindow):
         self.edit_pending = 0
         self.edit_dirty = False
         self.edit_saving = False
+        self.edit_replacing = False  # one replace job at a time; see replace_blocked()
         self.edit_close_after_save = False
         self.edit_save_succeeded = False
         self._edit_loaded = False
@@ -559,6 +858,7 @@ class Window(QMainWindow):
         self._edit_converted = False
         self._position_key = None
         self._viewport_key = None
+        self._viewport_position = None
         self._position_value = None
         self._status_modified = False
         self._newline_revision = None
@@ -582,8 +882,26 @@ class Window(QMainWindow):
         self.statusBar().showMessage(tr("파일을 여세요."))
         self._font_reflow_pending = False
         self._layout_pending = False
+        self._theme = current_theme()
+        self._theme_connected = True
         font_settings().changed.connect(self.apply_font)
         font_settings().line_numbers_changed.connect(self.apply_line_numbers)
+        font_settings().tab_width_changed.connect(self.apply_tab_width)
+        font_settings().theme_changed.connect(self.apply_theme)
+        self.apply_theme(self._theme)
+
+    def apply_theme(self, theme_or_name):
+        if self._closed:
+            return
+        theme = get_theme(theme_or_name) if isinstance(theme_or_name, str) else theme_or_name
+        self._theme = theme
+        if self.isWindow():
+            apply_application_theme(theme)
+            apply_window_chrome(self, theme)
+        self.viewer.apply_theme(theme)
+        if self.edit_canvas is not None:
+            self.edit_canvas.apply_theme(theme)
+        self.performance_overlay.apply_theme(theme)
 
     def apply_line_numbers(self, show):
         """Show or hide line numbers; the line count and file reads are unchanged."""
@@ -592,6 +910,18 @@ class Window(QMainWindow):
         self.viewer.set_line_numbers(show)
         if self.edit_canvas is not None:
             self.edit_canvas.set_line_numbers(show)
+        if self.isVisible():
+            self.viewer.refresh_layout()
+        else:
+            self._layout_pending = True
+
+    def apply_tab_width(self, width):
+        """Change tab stops; the line count and file reads are unchanged."""
+        if self._closed:
+            return
+        self.viewer.set_tab_width(width)
+        if self.edit_canvas is not None:
+            self.edit_canvas.set_tab_width(width)
         if self.isVisible():
             self.viewer.refresh_layout()
         else:
@@ -606,6 +936,8 @@ class Window(QMainWindow):
             self.edit_canvas.apply_font(font)
         if self.csv_view is not None:
             self.csv_view.apply_font(font)
+        if self._markdown_view is not None:
+            self._markdown_view.apply_font(font)
         # Hidden tabs re-measure and read their bounded viewport when shown.
         if self.isVisible():
             self._reflow_font()
@@ -627,7 +959,14 @@ class Window(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
-        if self._font_reflow_pending:
+        if self.isWindow():
+            apply_window_chrome(self, self._theme)
+        font = current_font()
+        views = (self.viewer, self.edit_canvas, self.csv_view)
+        # Reparenting a tab can restore the font Qt cached at stylesheet polish.
+        if any(view is not None and view.font() != font for view in views):
+            self.apply_font(font)
+        elif self._font_reflow_pending:
             self._reflow_font()
         elif self._layout_pending:
             self._layout_pending = False
@@ -653,6 +992,10 @@ class Window(QMainWindow):
         from .edit_canvas import EditCanvas
         from .edit_controller import EditController
 
+        # Keep focus with this document during asynchronous edit setup. If the
+        # user changes panes before it finishes, do not take focus back.
+        if self.isVisible():
+            self.viewer.setFocus()
         self._resize_pending = False
         self._search_cancel.set()
         self._search_request += 1
@@ -664,6 +1007,10 @@ class Window(QMainWindow):
         self._view_newline_label.hide()
         self._boundary_label.hide()
         self._cancel_index()
+        # The edit canvas colours the edit model itself (_update_edit_syntax).
+        self._stop_syntax()
+        self._reset_edit_syntax()
+        self.close_markdown_preview()
         if self.performance.enabled:
             self.performance_overlay.set_enabled(False)
         self.generation += 1
@@ -673,6 +1020,7 @@ class Window(QMainWindow):
         self.wheel_request = None
         canvas = EditCanvas(self.viewer.viewport())
         canvas.monitor = self.performance
+        canvas.apply_theme(self._theme)
         self.viewer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.viewer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         canvas.setGeometry(self.viewer.viewport().rect())
@@ -716,6 +1064,7 @@ class Window(QMainWindow):
         controller.format_promoted.connect(self._edit_format_promoted)
         controller.format_changed.connect(self._edit_format_changed)
         controller.csv_ready.connect(self._csv_ready)
+        controller.csv_config_failed.connect(self._csv_config_failed)
         controller.csv_page_ready.connect(self._csv_page_ready)
         controller.csv_page_failed.connect(self._csv_page_failed)
         controller.csv_edited.connect(self._csv_edited)
@@ -751,11 +1100,13 @@ class Window(QMainWindow):
         self.edit_pending += 1
         controller.start()
         canvas.show()
-        self._edit_rows(max(1, canvas.viewport().height() // max(1, canvas.fontMetrics().height())))
+        self._edit_rows(max(1, canvas.viewport().height() // canvas.line_height()))
         self.statusBar().showMessage(tr("편집 문서 여는 중…"))
         return True
 
     def eventFilter(self, watched, event):
+        if self._markdown_view is not None and watched is self.viewer and event.type() == QEvent.Type.Resize:
+            self._markdown_view.setGeometry(watched.rect())
         if self.edit_canvas is not None and watched is self.viewer.viewport() and event.type() == QEvent.Type.Resize:
             self.edit_canvas.setGeometry(watched.rect())
             if self.csv_view is not None:
@@ -800,17 +1151,32 @@ class Window(QMainWindow):
         if self.edit_controller.set_rows(rows):
             self.edit_pending += 1
 
+    def _set_edit_canvas_enabled(self, enabled):
+        canvas = self.edit_canvas
+        if canvas is None:
+            return
+        if not enabled and canvas.hasFocus():
+            # Leave a focus anchor in this pane while edits are disabled. If
+            # the user changes focus, the anchor naturally stops matching.
+            self.viewer.setFocus()
+        restore_focus = (enabled and not canvas.isEnabled() and self.viewer.hasFocus() and
+                         self.isVisible() and self.csv_view is None)
+        canvas.setEnabled(enabled)
+        if restore_focus:
+            canvas.setFocus()
+
     def _edit_updated(self, page, selection, modified, size):
+        if self._closed:
+            return
         self.first_page = True
         self._edit_loaded = True
         self.size = size
         self.edit_canvas.show_edit_page(page, selection, size)
-        self.edit_canvas.setEnabled(not self.edit_saving)
+        self._update_edit_syntax(page, size)
+        self._set_edit_canvas_enabled(not self.edit_saving)
         if self.csv_model is not None:
             self.csv_model.reset_revision(page.revision)
             self.csv_view.setEnabled(not self.edit_saving)
-        if not self.edit_saving and self.isVisible() and self.csv_view is None:
-            self.edit_canvas.setFocus()
         if self._csv_pending is not None:
             separator = self._csv_pending
             self._csv_pending = None
@@ -827,8 +1193,12 @@ class Window(QMainWindow):
             self._position_value = None
             changed = True
         if viewport_key != self._viewport_key:
+            if page.start_offset == 0:
+                self._viewport_position = (1, 1)
+            elif self._viewport_key != (page.stable_start_revision, viewport_key[1]):
+                self._viewport_position = None
             self._viewport_key = viewport_key
-            self.edit_canvas.set_top_line(None)
+            self.edit_canvas.set_top_line(None if self._viewport_position is None else self._viewport_position[0])
             changed = True
         if changed:
             self._position_timer.start()
@@ -837,7 +1207,7 @@ class Window(QMainWindow):
     def _request_position(self):
         if (self.edit_controller is not None and self._position_key is not None and
                 self._viewport_key is not None and self._position_key[0] == self._viewport_key[0]):
-            self.edit_controller.locate(*self._position_key, self._viewport_key[1])
+            self.edit_controller.locate(*self._position_key, self._viewport_key[1], self._viewport_position)
 
     def _edit_position_ready(self, revision, caret, line, column):
         if self._position_key != (revision, caret):
@@ -845,8 +1215,9 @@ class Window(QMainWindow):
         self._position_value = (line, column)
         self._render_edit_status()
 
-    def _edit_viewport_line_ready(self, revision, offset, line):
+    def _edit_viewport_line_ready(self, revision, offset, line, column):
         if self._viewport_key == (revision, offset) and self.edit_canvas is not None:
+            self._viewport_position = None if line is None else (line, column)
             self.edit_canvas.set_top_line(line)
 
     def _edit_newline_ready(self, revision, newline, complete):
@@ -894,6 +1265,8 @@ class Window(QMainWindow):
         self.modified_changed.emit(modified)
 
     def _edit_error(self, message):
+        if self._closed:
+            return
         if not self._edit_loaded:
             self._edit_open_failed = True
             self._csv_pending = None
@@ -919,9 +1292,7 @@ class Window(QMainWindow):
             self._edit_open_failed = False
             self.statusBar().showMessage(tr("읽기 전용 | 인코딩을 확인하세요."))
             self._boundary_label.setVisible(self.viewer.boundary_uncertain)
-            self._view_newline_label.show()
-            self._view_newline_stop = threading.Event()
-            self._start_view_newline()
+            self._resume_view_newline()
             self._schedule_read_line()
             return
         if (not self.edit_pending and self.edit_close_after_save and
@@ -934,7 +1305,7 @@ class Window(QMainWindow):
         self.edit_save_succeeded = error is None
         if error is not None:
             self.edit_close_after_save = False
-            self.edit_canvas.setEnabled(True)
+            self._set_edit_canvas_enabled(True)
             if self.csv_view is not None:
                 self.csv_view.setEnabled(True)
         self.edit_saved.emit(path, error)
@@ -942,7 +1313,7 @@ class Window(QMainWindow):
     def _edit_export_finished(self, path, error):
         self.edit_saving = False
         if error is not None:
-            self.edit_canvas.setEnabled(True)
+            self._set_edit_canvas_enabled(True)
             if self.csv_view is not None:
                 self.csv_view.setEnabled(True)
         self.edit_exported.emit(path, error)
@@ -956,7 +1327,7 @@ class Window(QMainWindow):
             self.edit_pending += 1
             self.edit_saving = True
             self.edit_save_succeeded = False
-            self.edit_canvas.setEnabled(False)
+            self._set_edit_canvas_enabled(False)
             if self.csv_view is not None:
                 self.csv_view.setEnabled(False)
             return True
@@ -969,7 +1340,7 @@ class Window(QMainWindow):
             self.edit_pending += 1
             self.edit_saving = True
             self.edit_save_succeeded = False
-            self.edit_canvas.setEnabled(False)
+            self._set_edit_canvas_enabled(False)
             if self.csv_view is not None:
                 self.csv_view.setEnabled(False)
             return True
@@ -981,7 +1352,7 @@ class Window(QMainWindow):
         if self.edit_controller.export(path, target, bom, newline, control):
             self.edit_pending += 1
             self.edit_saving = True
-            self.edit_canvas.setEnabled(False)
+            self._set_edit_canvas_enabled(False)
             if self.csv_view is not None:
                 self.csv_view.setEnabled(False)
             return True
@@ -993,7 +1364,7 @@ class Window(QMainWindow):
         if self.edit_controller.normalize_newlines(newline, conversion_control, edit_control):
             self.edit_pending += 1
             self.edit_saving = True
-            self.edit_canvas.setEnabled(False)
+            self._set_edit_canvas_enabled(False)
             if self.csv_view is not None:
                 self.csv_view.setEnabled(False)
             return True
@@ -1043,7 +1414,7 @@ class Window(QMainWindow):
         elif warning:
             QMessageBox.warning(self, tr("임시 파일 정리"), warning)
 
-    def search(self, text, repeat=False):
+    def search(self, text, repeat=False, *, case_sensitive=True, from_start=False):
         if self.edit_saving:
             return
         if self.csv_view is not None:
@@ -1052,13 +1423,15 @@ class Window(QMainWindow):
         self._search_cancel.set()
         self._search_cancel = threading.Event()
         self._search_request += 1
-        self._search_text = text
+        if (text, case_sensitive) != (self._search_text, self._search_case_sensitive):
+            self._search_next = None
+        self._search_text, self._search_case_sensitive = text, case_sensitive
         self._search_status = None
         self.viewer.set_highlight_pattern("")
         if self.edit_canvas is not None:
             self.edit_canvas.set_highlight_pattern("")
         if self.edit_controller is not None:
-            if self.edit_controller.search(text):
+            if self.edit_controller.search(text, from_start=from_start, case_sensitive=case_sensitive):
                 self.edit_pending += 1
                 if self._newline_value is None or not self._newline_value[1]:
                     self._position_timer.start()
@@ -1070,14 +1443,17 @@ class Window(QMainWindow):
             return
         reader, cancel = self.reader, self._search_cancel
         request, generation = self._search_request, self.generation
-        start = self._search_next if repeat and self._search_next is not None else self.viewer.offset
+        start = 0 if from_start else self.viewer.offset
+        if not from_start and repeat and self._search_next is not None:
+            start = self._search_next
+        self._search_start = start
         self.statusBar().showMessage(tr("검색 중…"))
 
         def run():
             try:
                 from .search import find_utf8
 
-                found = find_utf8(reader, text, start, cancel.is_set)
+                found = find_utf8(reader, text, start, cancel.is_set, case_sensitive=case_sensitive)
             except InterruptedError:
                 return
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
@@ -1094,7 +1470,8 @@ class Window(QMainWindow):
             QMessageBox.warning(self, tr("찾기 오류"), error)
             self.search_status_changed.emit(error)
         elif found is None:
-            self._search_next = None
+            if self._search_start and self._confirm_search_wrap(self._search_cancel):
+                return
             message = tr("검색 결과가 없습니다.")
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
@@ -1105,18 +1482,37 @@ class Window(QMainWindow):
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
 
-    def _edit_search_finished(self, found, error):
+    def _confirm_search_wrap(self, cancellation):
+        if cancellation.is_set() or self._closed:
+            return True
+        choice = QMessageBox.question(
+            self, tr("찾기"), tr("문서 끝에 도달했습니다. 처음부터 다시 찾으시겠습니까?"),
+            QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if cancellation.is_set() or self._closed:
+            return True
+        if choice == QMessageBox.StandardButton.Ok:
+            self.search(self._search_text, case_sensitive=self._search_case_sensitive, from_start=True)
+            return True
+        return False
+
+    def _edit_search_finished(self, found, error, cancellation, can_wrap):
+        if cancellation.is_set() or self._closed:
+            return
         if error is not None:
             QMessageBox.warning(self, tr("찾기 오류"), error)
             self.search_status_changed.emit(error)
         elif found is None:
+            if can_wrap and self._confirm_search_wrap(cancellation):
+                return
             message = tr("검색 결과가 없습니다.")
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
         else:
             self.search_status_changed.emit(tr("검색 결과: 바이트 {offset}", offset=f"{found[0]:,}"))
 
-    def select_all_matches(self, text):
+    def select_all_matches(self, text, *, case_sensitive=True):
         if self.edit_saving:
             return
         if self.csv_view is not None:
@@ -1125,9 +1521,10 @@ class Window(QMainWindow):
         self._search_cancel.set()
         self._search_cancel = threading.Event()
         self._search_request += 1
-        self._search_text = text
+        self._search_text, self._search_case_sensitive = text, case_sensitive
+        self._search_next = None
         if self.edit_controller is not None:
-            if self.edit_controller.select_all_matches(text):
+            if self.edit_controller.select_all_matches(text, case_sensitive=case_sensitive):
                 self.edit_pending += 1
                 if self._newline_value is None or not self._newline_value[1]:
                     self._position_timer.start()
@@ -1145,7 +1542,7 @@ class Window(QMainWindow):
             try:
                 from .search import count_utf8
 
-                count, first = count_utf8(reader, text, 0, cancel.is_set)
+                count, first = count_utf8(reader, text, 0, cancel.is_set, case_sensitive=case_sensitive)
             except InterruptedError:
                 return
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
@@ -1168,7 +1565,7 @@ class Window(QMainWindow):
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
         else:
-            self.viewer.set_highlight_pattern(text)
+            self.viewer.set_highlight_pattern(text, case_sensitive=self._search_case_sensitive)
             if first is not None:
                 self._search_next = first[1]
                 self.seek(first[0])
@@ -1176,7 +1573,9 @@ class Window(QMainWindow):
             self.statusBar().showMessage(message)
             self.search_status_changed.emit(message)
 
-    def _edit_select_all_finished(self, text, count, _first, error):
+    def _edit_select_all_finished(self, text, count, _first, error, cancellation):
+        if cancellation.is_set() or self._closed:
+            return
         if error is not None:
             QMessageBox.warning(self, tr("찾기 오류"), error)
             self.search_status_changed.emit(error)
@@ -1189,7 +1588,7 @@ class Window(QMainWindow):
             self.search_status_changed.emit(message)
         else:
             if self.edit_canvas is not None:
-                self.edit_canvas.set_highlight_pattern(text)
+                self.edit_canvas.set_highlight_pattern(text, case_sensitive=self._search_case_sensitive)
             message = tr("모두 선택: {count}개 일치", count=f"{count:,}")
             self._search_status = message
             self._render_edit_status()
@@ -1201,59 +1600,71 @@ class Window(QMainWindow):
             self.edit_controller.clear_selected_matches()
             self._render_edit_status()
 
-    def replace_one(self, find_text, replace_text):
-        if self.edit_saving:
-            return False
+    def replace_blocked(self):
+        """Return True, warning when useful, if a replace cannot start now."""
+        if self.edit_saving or self.edit_replacing:
+            return True
         if self.csv_view is not None:
             QMessageBox.warning(self, tr("바꾸기"), tr("텍스트 보기로 전환한 뒤 검색하세요."))
-            return False
+            return True
         if self.edit_controller is None:
             QMessageBox.warning(self, tr("바꾸기"), tr("편집 모드(Ctrl+E)에서 바꾸기를 사용할 수 있습니다."))
+            return True
+        return False
+
+    def replace_one(self, find_text, replace_text, *, case_sensitive=True):
+        if self.replace_blocked():
             return False
-        self._search_text = find_text
+        self._search_text, self._search_case_sensitive = find_text, case_sensitive
+        self._search_next = None
         self._search_status = None
         if self.edit_canvas is not None:
             self.edit_canvas.set_highlight_pattern("")
-        if self.edit_controller.replace_one(find_text, replace_text):
+        if self.edit_controller.replace_one(find_text, replace_text, case_sensitive=case_sensitive):
             self.edit_pending += 1
+            self.edit_replacing = "one"
             if self._newline_value is None or not self._newline_value[1]:
                 self._position_timer.start()
             return True
         return False
 
-    def replace_all(self, find_text, replace_text, conversion_control=None, edit_control=None):
-        if self.edit_saving:
+    def replace_all(self, find_text, replace_text, conversion_control=None, edit_control=None, *, case_sensitive=True):
+        if self.replace_blocked():
             return False
-        if self.csv_view is not None:
-            QMessageBox.warning(self, tr("바꾸기"), tr("텍스트 보기로 전환한 뒤 검색하세요."))
-            return False
-        if self.edit_controller is None:
-            QMessageBox.warning(self, tr("바꾸기"), tr("편집 모드(Ctrl+E)에서 바꾸기를 사용할 수 있습니다."))
-            return False
-        self._search_text = find_text
+        self._search_text, self._search_case_sensitive = find_text, case_sensitive
+        self._search_next = None
         self._search_status = None
         if self.edit_canvas is not None:
             self.edit_canvas.set_highlight_pattern("")
-        if self.edit_controller.replace_all(find_text, replace_text, conversion_control, edit_control):
+        if self.edit_controller.replace_all(find_text, replace_text, conversion_control, edit_control,
+                                            case_sensitive=case_sensitive):
             self.edit_pending += 1
+            self.edit_replacing = "all"
             self.edit_saving = True
-            self.edit_canvas.setEnabled(False)
+            self._set_edit_canvas_enabled(False)
             if self._newline_value is None or not self._newline_value[1]:
                 self._position_timer.start()
             return True
         return False
 
     def _edit_replace_finished(self, count, next_found, error):
-        if self.edit_saving:
+        from .edit_controller import REPLACE_CANCELLED
+
+        # Only "replace all" holds edit_saving; a single replace must not
+        # release a lock taken by a save queued behind it.
+        mode, self.edit_replacing = self.edit_replacing, False
+        if mode == "all" and self.edit_saving:
             self.edit_saving = False
             if self.edit_canvas is not None:
-                self.edit_canvas.setEnabled(True)
-                if self.isVisible() and self.csv_view is None:
-                    self.edit_canvas.setFocus()
+                self._set_edit_canvas_enabled(True)
         self.edit_replaced.emit(count, next_found, error)
         if error is not None:
             QMessageBox.warning(self, tr("바꾸기 오류"), error)
             self.search_status_changed.emit(error)
+        elif count == REPLACE_CANCELLED:
+            message = tr("바꾸기를 취소했습니다.")
+            self.statusBar().showMessage(message)
+            self.search_status_changed.emit(message)
         elif count == 0 and next_found is None:
             self._search_status = None
             message = tr("검색 결과가 없습니다.")
@@ -1270,6 +1681,12 @@ class Window(QMainWindow):
     def background_idle(self):
         return (self.pool.idle() and (self.edit_controller is None or self.edit_controller.idle()) and
                 all(controller.idle() for controller in self._retired_edit_controllers))
+
+    def supports_table_view(self):
+        return self.path is not None and Path(self.path).suffix.lower() in (".csv", ".tsv")
+
+    def supports_markdown_preview(self):
+        return language_for_path(self.path) == "markdown"
 
     def start_csv(self, separator):
         if self.edit_controller is None:
@@ -1306,6 +1723,7 @@ class Window(QMainWindow):
         self.edit_canvas.hide()
         view.show()
         view.setFocus()
+        self.view_mode_changed.emit()
         if self.edit_controller.csv_configure(separator, generation):
             self.edit_pending += 1
 
@@ -1345,6 +1763,7 @@ class Window(QMainWindow):
         dialog.start()
 
     def show_text(self):
+        self.close_markdown_preview()
         self._csv_pending = None
         if self.csv_view is not None:
             if not self.csv_view.commit_editor():
@@ -1358,12 +1777,19 @@ class Window(QMainWindow):
             self.csv_view = self.csv_model = None
             self.edit_canvas.show()
             self.edit_canvas.setFocus()
+            self.view_mode_changed.emit()
         return True
 
     def _csv_ready(self, generation, separator):
         if self.csv_model is not None and self.csv_model.generation == generation:
-            self.statusBar().showMessage(tr("CSV 표 | 구분자: ") + (tr("탭") if separator == b"\t" else tr("쉼표")))
+            label = tr("탭") if separator == b"\t" else tr("쉼표")
+            self.statusBar().showMessage(tr("표 보기 | 구분자 {separator}", separator=label))
             self.csv_model.fetchMore()
+
+    def _csv_config_failed(self, generation, message):
+        if self.csv_model is not None and self.csv_model.generation == generation:
+            self.show_text()
+            QMessageBox.warning(self, tr("표 오류"), message)
 
     def _csv_request_page(self, start, token):
         if self.edit_controller.csv_page(start, token):
@@ -1378,8 +1804,12 @@ class Window(QMainWindow):
             self.csv_model.receive_page(token, page)
 
     def _csv_page_failed(self, token, message):
-        if self.csv_model is not None:
-            self.csv_model.receive_error(token, message)
+        model = self.csv_model
+        if model is not None and token in model.pending and model.rowCount() == 0:
+            self.show_text()
+            QMessageBox.warning(self, tr("표 오류"), message)
+        elif model is not None:
+            model.receive_error(token, message)
 
     def _csv_edited(self, revision):
         if self.csv_model is not None:
@@ -1448,8 +1878,7 @@ class Window(QMainWindow):
             if owner is not self and isinstance(owner, EditorWindow):
                 # A drop on a split pane opens the files in that pane.
                 tabs = owner.tabs_of(self)
-                for path in paths:
-                    owner.open_file(path, tabs)
+                QTimer.singleShot(0, lambda: owner.open_paths(paths, tabs))
             else:
                 self.open_file(paths[0])
         else:
@@ -1460,6 +1889,7 @@ class Window(QMainWindow):
         self._search_cancel.set()
         self._view_newline_stop.set()
         self._view_newline_stop = threading.Event()
+        self._view_newline_value = None
         self._view_newline_label.setText(tr("줄바꿈 확인 중"))
         self._view_newline_label.show()
         self._boundary_label.hide()
@@ -1471,6 +1901,8 @@ class Window(QMainWindow):
         self._search_status = None
         self.viewer.set_highlight_pattern("")
         self._cancel_index()
+        self._stop_syntax()
+        self.close_markdown_preview()
         self.stop = threading.Event()
         self.generation += 1
         generation = self.generation
@@ -1527,6 +1959,8 @@ class Window(QMainWindow):
                 reader.manual_utf8 = encoding == "utf-8"
                 reader.manual_encoding = encoding is not None
                 reader.source_fingerprint = fingerprint
+                reader.view_start = (2 if selected in ("utf-16-le", "utf-16-be") and
+                                     guess.encoding == selected and guess.bom else 0)
                 reader.encoding_label = f"{selected.upper()} ({certainty})"
                 self.bridge.opened.emit(generation, str(path), reader)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
@@ -1538,35 +1972,342 @@ class Window(QMainWindow):
             return
         self.path, self.reader, self.size = path, reader, reader.size
         self._encoding_label = reader.encoding_label
-        self.viewer.set_file_size(reader.size)
-        self.setWindowTitle(f"{path} — Gavi Editor")
+        self.viewer.set_file_size(reader.size, getattr(reader, "view_start", 0))
+        self.setWindowTitle(f"{path} — gaviEditor")
+        self.file_opened.emit()
         self.seek(0)
-        self._start_view_newline()
+        self._start_syntax(generation, path, reader)
         if reader.view_encoding in ("cp949", "euc-kr"):
             self._start_boundary_index(generation, reader, self.stop)
+        # The line index pass also reports line-ending kinds, so the read view
+        # does not scan the file a second time for them. CR and LF are single
+        # bytes that never occur inside a UTF-8, CP949 or EUC-KR character,
+        # so the native byte index serves those encodings; UTF-16 needs the
+        # code-unit aware Python index.
         if reader.view_encoding not in ("utf-16-le", "utf-16-be") and all(hasattr(reader, name) for name in ('start_indexing', 'index_status', 'cancel_indexing')):
             try:
                 reader.start_indexing()
+                if "newline_kinds" not in reader.index_status():
+                    # Compatibility: an older native engine without newline kinds.
+                    self._start_view_newline_scan()
                 self.index_timer.start()
             except Exception as exc:  # noqa: BLE001 - report native indexing failures
+                self._view_newline_ready(generation, None, True)
                 self._error(generation, tr("인덱싱 오류: {error}", error=error_text(exc)))
             return
         stop = self.stop
         view_encoding = reader.view_encoding
         def index():
+            shown = None
+
+            def newline_progress(kinds):
+                nonlocal shown
+                if kinds != shown:
+                    shown = kinds
+                    label, final = _index_newline(kinds, False)
+                    if label is not None:
+                        self.bridge.view_newline.emit(generation, label, final)
+
             try:
                 reader = file_reader(path, self.performance)
                 progress = lambda done, total: self.bridge.progress.emit(generation, done, total)
                 if view_encoding in ("utf-16-le", "utf-16-be"):
                     from .encoded_view import build_index as build_encoded_index
-                    result = build_encoded_index(reader, view_encoding, stop.is_set, progress)
+                    result = build_encoded_index(reader, view_encoding, stop.is_set, progress,
+                                                 newline_progress=newline_progress)
                 else:
-                    result = build_index(reader, stop.is_set, progress)
-                if not stop.is_set():
+                    result = build_index(reader, stop.is_set, progress, newline_progress=newline_progress)
+                if stop.is_set():
+                    # Stopped before the end: a newer generation drops this;
+                    # an error stop of this one leaves the kinds unknown.
+                    self.bridge.view_newline.emit(generation, None, True)
+                else:
+                    # A completed pass reported its final kinds last.
+                    final = (None, True) if shown is None else _index_newline(shown, True)
+                    self.bridge.view_newline.emit(generation, *final)
                     self.bridge.indexed.emit(generation, result, None)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
+                self.bridge.view_newline.emit(generation, None, True)
                 self.bridge.error.emit(generation, tr("인덱싱 오류: {error}", error=error_text(exc)))
         self.pool.submit(index)
+
+    def _stop_syntax(self):
+        if self._syntax_control is not None:
+            self._syntax_control.cancel()
+            self._syntax_control = None
+        self._syntax_language = None
+        self.viewer.set_syntax(None)
+        self._syntax_label.hide()
+
+    def _show_syntax_status(self, text, tooltip):
+        self._syntax_label.setText(text)
+        self._syntax_label.setToolTip(tooltip)
+        self._syntax_label.show()
+
+    def _start_syntax(self, generation, path, reader):
+        """Colour a small UTF-8 source file in the background (read view only)."""
+        from .syntax import SYNTAX_LIMIT, language_for_path, language_label
+
+        language = language_for_path(path)
+        self._syntax_language = language
+        if language is None:
+            return
+        label = language_label(language)
+        off = tr("{language} · 강조 꺼짐", language=label)
+        if getattr(reader, "view_encoding", "utf-8") != "utf-8":
+            self._show_syntax_status(off, tr("UTF-8 파일만 구문을 강조합니다."))
+            return
+        if reader.size > SYNTAX_LIMIT:
+            self._show_syntax_status(off, tr("4 MiB를 넘는 파일은 구문 강조 없이 표시합니다."))
+            return
+        if not hasattr(reader, "highlight"):
+            return  # the Python fallback engine has no highlighter
+        try:
+            import gavi_core
+
+            control = gavi_core.SaveControl()
+        except (ImportError, AttributeError):
+            control = None
+        self._syntax_control = control
+        self._show_syntax_status(label, tr("구문 강조 중…"))
+
+        def run():
+            try:
+                result = reader.highlight(language, SYNTAX_LIMIT, control)
+            except Exception as exc:  # noqa: BLE001 - colours are optional; report and keep plain text
+                self.bridge.syntax_ready.emit(generation, None, error_text(exc))
+                return
+            self.bridge.syntax_ready.emit(generation, result, None)
+
+        self.pool.submit(run)
+
+    def _syntax_ready(self, generation, result, error):
+        if self._closed or generation != self.generation or self.edit_controller is not None:
+            return
+        self._syntax_control = None
+        from .syntax import SyntaxSpans, language_label
+
+        label = language_label(self._syntax_language)
+        off = tr("{language} · 강조 꺼짐", language=label)
+        if error is not None:
+            self._show_syntax_status(off, tr("구문 강조를 하지 못했습니다: {error}", error=error))
+            return
+        if result is None:
+            self._show_syntax_status(off, tr("UTF-8이 아닌 바이트가 있어 구문 강조 없이 표시합니다."))
+            return
+        self.viewer.set_syntax(SyntaxSpans(*result))
+        self._show_syntax_status(label, tr("구문 강조 사용 중"))
+
+    def _update_edit_syntax(self, page, size):
+        """Keep edit-mode colours on the displayed revision; refresh in the background."""
+        from .syntax import SYNTAX_LIMIT, language_for_path, language_label
+
+        self._edit_seen[page.revision] = None
+        self._edit_seen.move_to_end(page.revision)
+        if page.edit is not None:
+            self._edit_history[page.edit[0]] = (page.revision, page.edit[1], page.edit[2])
+            self._edit_history.move_to_end(page.edit[0])
+        for history in (self._edit_seen, self._edit_history):
+            while len(history) > 512:
+                history.popitem(last=False)
+        language = language_for_path(self.path)
+        if language is None:
+            if self._edit_syntax is not None or self._edit_syntax_next is not None:
+                self._edit_syntax = self._edit_syntax_next = None
+                self.edit_canvas.set_syntax(None)
+            self._syntax_label.hide()
+            return
+        label = language_label(language)
+        if size > SYNTAX_LIMIT:
+            if self._edit_syntax is not None:
+                self._edit_syntax = self._edit_syntax_next = None
+                self.edit_canvas.set_syntax(None)
+            self._show_syntax_status(tr("{language} · 강조 꺼짐", language=label),
+                                     tr("4 MiB를 넘는 파일은 구문 강조 없이 표시합니다."))
+            return
+        following = self._edit_syntax_next
+        if following is not None and following.revision == page.revision:
+            self._edit_syntax, self._edit_syntax_next = following, None
+            self.edit_canvas.set_syntax(following)
+        elif self._edit_syntax is not None:
+            self._edit_syntax.follow(page.revision, page.edit)
+        if self._edit_syntax is None or self._edit_syntax.revision != page.revision:
+            if self._syntax_label.isHidden():
+                self._show_syntax_status(label, tr("구문 강조 중…"))
+            self._request_edit_syntax(language)
+
+    def _request_edit_syntax(self, language):
+        if self._edit_syntax_running or self.edit_controller is None:
+            return
+        document = self.edit_controller.document()
+        if document is None or not hasattr(document, "highlight"):
+            return
+        from .syntax import SYNTAX_LIMIT
+
+        self._edit_syntax_running = True
+        generation = self.generation
+
+        def run():
+            try:
+                result = document.highlight(language, SYNTAX_LIMIT)
+            except Exception as exc:  # noqa: BLE001 - colours are optional; report and keep plain text
+                self.bridge.edit_syntax_ready.emit(generation, None, error_text(exc))
+                return
+            self.bridge.edit_syntax_ready.emit(generation, (language, result), None)
+
+        self.pool.submit(run)
+
+    def _edit_syntax_ready(self, generation, result, error):
+        if self._closed or generation != self.generation or self.edit_canvas is None:
+            return
+        self._edit_syntax_running = False
+        from .syntax import EditSyntax, SyntaxSpans, language_for_path, language_label
+
+        language = language_for_path(self.path)
+        if language is None:
+            return
+        label = language_label(language)
+        off = tr("{language} · 강조 꺼짐", language=label)
+        if error is not None:
+            self._show_syntax_status(off, tr("구문 강조를 하지 못했습니다: {error}", error=error))
+            return
+        result_language, spans = result
+        page = self.edit_canvas.page
+        if result_language != language or page is None:
+            self._request_edit_syntax(language)
+            return
+        if spans is None:
+            self._edit_syntax = self._edit_syntax_next = None
+            self.edit_canvas.set_syntax(None)
+            self._show_syntax_status(off, tr("UTF-8이 아닌 바이트가 있어 구문 강조 없이 표시합니다."))
+            return
+        revision, *arrays = spans
+        state = EditSyntax(SyntaxSpans(*arrays), revision)
+        if revision not in self._edit_seen:
+            # The document is ahead of the displayed page; use it once shown.
+            self._edit_syntax_next = state
+            return
+        # Follow single edits published while the job ran.
+        while state.valid and state.current != page.revision:
+            step = self._edit_history.get(state.current)
+            if step is None:
+                break
+            state.follow(step[0], (state.current, step[1], step[2]))
+        if state.valid and state.current == page.revision:
+            self._edit_syntax = state
+            self.edit_canvas.set_syntax(state)
+            self._show_syntax_status(label, tr("구문 강조 사용 중"))
+        if state.revision != page.revision:
+            self._request_edit_syntax(language)
+
+    def _reset_edit_syntax(self):
+        # A job of an older generation is ignored when it finishes.
+        self._edit_syntax_running = False
+        self._edit_syntax = self._edit_syntax_next = None
+        self._edit_history.clear()
+        self._edit_seen.clear()
+
+    def markdown_preview_active(self):
+        return self._markdown_view is not None or self._markdown_pending
+
+    def toggle_markdown_preview(self):
+        if self.markdown_preview_active():
+            self.close_markdown_preview()
+            return False
+        from .syntax import MARKDOWN_PREVIEW_LIMIT
+
+        editing = self.edit_controller is not None
+        document = self.edit_controller.document() if editing else None
+        if not self.supports_markdown_preview() or (document is None if editing else self.reader is None):
+            message = tr("Markdown 파일(.md)을 연 탭에서 사용할 수 있습니다.")
+        elif self.csv_view is not None:
+            message = tr("표 보기에서는 Markdown 미리보기를 사용할 수 없습니다.")
+        elif (self.size if editing else self.reader.size) > MARKDOWN_PREVIEW_LIMIT:
+            message = tr("1 MiB를 넘는 Markdown 파일은 미리보기를 지원하지 않습니다.")
+        else:
+            message = None
+        if message is not None:
+            self.statusBar().showMessage(message)
+            self.view_mode_changed.emit()
+            return False
+        self._markdown_request += 1
+        request, generation, reader = self._markdown_request, self.generation, self.reader
+        encoding = "utf-8" if editing else getattr(reader, "view_encoding", "utf-8")
+        self._markdown_pending = True
+        self.statusBar().showMessage(tr("Markdown 미리보기 준비 중…"))
+
+        def read_source():
+            chunks, offset = [], 0
+            while offset < reader.size:
+                data = checked_read(reader, offset, min(MAX_READ, reader.size - offset))
+                if not data:
+                    raise OSError(tr("파일을 끝까지 읽지 못했습니다."))
+                chunks.append(data)
+                offset += len(data)
+            return b"".join(chunks)
+
+        def read_document():
+            # The edit model is UTF-8; one bounded read sees one revision.
+            _revision, data = document.read_versioned(0, MARKDOWN_PREVIEW_LIMIT)
+            if document.size > MARKDOWN_PREVIEW_LIMIT:
+                raise ValueError(tr("1 MiB를 넘는 Markdown 파일은 미리보기를 지원하지 않습니다."))
+            return data
+
+        def run():
+            try:
+                data = read_document() if editing else read_source()
+                text = data.decode(encoding, errors="replace").removeprefix("\ufeff")
+            except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
+                self.bridge.markdown_ready.emit(generation, request, None, error_text(exc))
+                return
+            self.bridge.markdown_ready.emit(generation, request, text, None)
+
+        self.pool.submit(run)
+        self.view_mode_changed.emit()
+        return True
+
+    def _markdown_ready(self, generation, request, text, error):
+        if (self._closed or generation != self.generation or request != self._markdown_request
+                or not self._markdown_pending):
+            return
+        self._markdown_pending = False
+        if error is not None:
+            self.statusBar().showMessage(tr("Markdown 미리보기 오류: {error}", error=error))
+            self.view_mode_changed.emit()
+            return
+        from .markdown_preview import MarkdownPreview
+
+        view = MarkdownPreview(self.viewer)
+        view.setGeometry(self.viewer.rect())
+        # Parsing runs on the GUI thread (PySide keeps the GIL during
+        # setMarkdown); the size limit bounds this pause.
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            view.set_markdown(text, self.viewer.font())
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._markdown_view = view
+        self.viewer.installEventFilter(self)
+        view.show()
+        view.raise_()
+        if self.isVisible():
+            view.setFocus()
+        self.statusBar().showMessage(tr("Markdown 미리보기"))
+        self.view_mode_changed.emit()
+
+    def close_markdown_preview(self):
+        was_active = self.markdown_preview_active()
+        self._markdown_request += 1
+        self._markdown_pending = False
+        view, self._markdown_view = self._markdown_view, None
+        if view is not None:
+            focused = view.hasFocus()
+            view.hide()
+            view.deleteLater()
+            if focused:
+                self.viewer.setFocus()
+        if was_active:
+            self.view_mode_changed.emit()
 
     def _start_boundary_index(self, generation, reader, stop):
         from .encoded_boundaries import BoundaryIndex
@@ -1598,7 +2339,14 @@ class Window(QMainWindow):
                 not self._seek_running and self._pending_seek is None):
             self.seek(self.viewer.offset)
 
-    def _start_view_newline(self):
+    def _start_view_newline_scan(self):
+        """Fallback only: find line-ending kinds with a separate full read.
+
+        A normal open takes them from the line index pass. This runs when no
+        index pass can report them: an older native engine without
+        ``newline_kinds``, or a return from a failed edit start that
+        cancelled an unfinished index pass.
+        """
         if self.reader is None or self.edit_controller is not None:
             return
         from .newline_scan import NewlineScanner
@@ -1632,17 +2380,55 @@ class Window(QMainWindow):
     def _view_newline_ready(self, generation, newline, complete):
         if generation != self.generation or self.edit_controller is not None:
             return
+        value, shown = (newline, complete), self._view_newline_value
+        if value == shown:
+            return  # the native index is polled; keep the label unchanged
+        if newline is None and shown is not None and shown[0] is not None and shown[1]:
+            return  # kinds settled before a pass failed remain true
+        self._view_newline_value = value
         self._view_newline_label.setText(_newline_text(newline) + (tr(" (확인 중)") if not complete else ""))
 
-    def seek(self, offset):
+    def _poll_index_newline(self, state):
+        """Show the kinds a native index pass has found; old engines lack them."""
+        kinds = state.get("newline_kinds")
+        if kinds is None:
+            return  # an older engine: the fallback scan reports instead
+        label, final = _index_newline(frozenset(kinds), bool(state["complete"]))
+        if label is not None:
+            self._view_newline_ready(self.generation, label, final)
+
+    def _resume_view_newline(self):
+        """Show the read view's line endings again after an edit start failed.
+
+        Starting edit mode cancelled the index pass. A final result is kept;
+        a native pass that finished before the cancel still has its kinds.
+        Only an unfinished pass needs the fallback scan.
+        """
+        self._view_newline_label.show()
+        if self._view_newline_value is not None and self._view_newline_value[1]:
+            return
+        reader = self.reader
+        if (reader is not None and reader.view_encoding not in ("utf-16-le", "utf-16-be") and
+                hasattr(reader, "index_status")):
+            try:
+                state = reader.index_status()
+            except Exception:  # noqa: BLE001 - fall back to the separate scan
+                state = {}
+            if state.get("complete") and state.get("newline_kinds") is not None:
+                self._poll_index_newline(state)
+                return
+        self._view_newline_stop = threading.Event()
+        self._start_view_newline_scan()
+
+    def seek(self, offset, *, reflow=False):
         if self.path is None:
             return
         self.pending_lines = 0
         self.wheel_request = None
         self.request += 1
         request, generation, reader = self.request, self.generation, self.reader
-        count = max(1, self.viewer.viewport().height() // max(1, self.viewer.fontMetrics().height()) + 1)
-        self._pending_seek = (generation, request, reader, offset, count)
+        count = max(1, self.viewer.viewport().height() // self.viewer.line_height() + 1)
+        self._pending_seek = (generation, request, reader, offset, count, reflow)
         self._start_seek()
 
     def _viewer_resized(self):
@@ -1653,7 +2439,7 @@ class Window(QMainWindow):
         if self._seek_running or self._pending_seek is not None or self.wheel_request is not None:
             self._resize_pending = True
         else:
-            self.seek(self.viewer.offset)
+            self.seek(self.viewer.offset, reflow=True)
 
     def _finish_deferred_resize(self):
         if self._closed or self.edit_controller is not None:
@@ -1662,18 +2448,24 @@ class Window(QMainWindow):
         if (self._resize_pending and not self._seek_running and self._pending_seek is None and
                 self.wheel_request is None and not self.pending_lines):
             self._resize_pending = False
-            self.seek(self.viewer.offset)
+            self.seek(self.viewer.offset, reflow=True)
 
     def _start_seek(self):
         if self._seek_running or self._pending_seek is None:
             return
-        generation, request, reader, offset, count = self._pending_seek
+        generation, request, reader, offset, count, reflow = self._pending_seek
         self._pending_seek = None
         self._seek_running = True
 
         def read():
             try:
-                page = _read_viewport(reader, offset, count)
+                page = None
+                if reflow and offset and reader.size <= MAX_READ:
+                    first = _read_viewport(reader, 0, count)
+                    if first.next_offset == reader.size and not first.truncated and len(first.lines) < count:
+                        page = first
+                if page is None:
+                    page = _read_viewport(reader, offset, count)
                 self.bridge.seek_done.emit(generation, request, page, None)
             except Exception as exc:  # noqa: BLE001 - report worker failures to the UI
                 self.bridge.seek_done.emit(generation, request, None, error_text(exc))
@@ -1700,6 +2492,9 @@ class Window(QMainWindow):
     def scroll_lines(self, lines):
         if self.path is None:
             return
+        if (self.viewer._full_line_count is not None and self.viewer.verticalScrollBar().maximum() == 0 and
+                self.viewer.offset == self.viewer._first_offset):
+            return
         self.pending_lines = max(-10000, min(10000, self.pending_lines + lines))
         if self.wheel_request is None:
             self._read_scroll()
@@ -1713,7 +2508,7 @@ class Window(QMainWindow):
         request, generation, reader = self.request, self.generation, self.reader
         self.wheel_request = request
         offset = self.viewer.offset
-        count = max(1, self.viewer.viewport().height() // max(1, self.viewer.fontMetrics().height()) + 1)
+        count = max(1, self.viewer.viewport().height() // self.viewer.line_height() + 1)
 
         def read():
             try:
@@ -1829,15 +2624,19 @@ class Window(QMainWindow):
                 self._schedule_read_line()
             if state['error']:
                 self.index_timer.stop()
+                self._view_newline_ready(self.generation, None, True)
                 self._error(self.generation, tr("인덱싱 오류: {error}", error=error_text(state['error'])))
             elif state['complete']:
                 self.index_timer.stop()
+                self._poll_index_newline(state)
                 self._index_complete_status = self._indexed_text(state['lines'])
                 self.statusBar().showMessage(self._index_complete_status)
             else:
+                self._poll_index_newline(state)
                 self._progress(self.generation, state['scanned_bytes'], self.size)
         except Exception as exc:  # noqa: BLE001 - stop polling and report native failures
             self.index_timer.stop()
+            self._view_newline_ready(self.generation, None, True)
             self._error(self.generation, tr("인덱싱 오류: {error}", error=error_text(exc)))
 
     def _indexed_text(self, lines):
@@ -1886,6 +2685,9 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         self._closed = True
+        if self._theme_connected:
+            self._theme_connected = False
+            font_settings().theme_changed.disconnect(self.apply_theme)
         self._resize_pending = False
         self._position_timer.stop()
         self._search_cancel.set()
@@ -1894,6 +2696,10 @@ class Window(QMainWindow):
         self._read_line_timer.stop()
         self.generation += 1
         self._cancel_index()
+        if self._syntax_control is not None:
+            self._syntax_control.cancel()
+            self._syntax_control = None
+        self._markdown_request += 1
         self.pool.shutdown(wait=False, cancel_futures=True)
         if self.edit_controller is not None:
             self.edit_controller.close()
@@ -1913,15 +2719,207 @@ class Workspace:
         self.windows = set()
 
 
+class _TabDropOverlay(QWidget):
+    """Translucent highlight over the pane that will receive a dragged tab."""
+
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.setObjectName("tabDropOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.hide()
+
+    def paintEvent(self, _event):
+        color = self.palette().color(QPalette.ColorRole.Highlight)
+        fill = QColor(color)
+        fill.setAlpha(40)
+        painter = QPainter(self)
+        painter.fillRect(self.rect(), fill)
+        painter.setPen(QPen(color, 2))
+        painter.drawRect(QRectF(self.rect()).adjusted(1, 1, -1, -1))
+
+
+class _TabDragTracker(QObject):
+    """Application-wide filter installed only while a tab button is held.
+
+    Watching every widget (not only the tab bar) lets a drag end cleanly even
+    when the release is lost, e.g. a screenshot tool takes the mouse: the next
+    move without the button, Escape or the app losing focus cancels it.
+    """
+
+    def __init__(self, window):
+        super().__init__(window)
+        self._window = window
+        self._installed = False
+
+    def start(self):
+        if not self._installed:
+            QApplication.instance().installEventFilter(self)
+            self._installed = True
+
+    def stop(self):
+        if self._installed:
+            QApplication.instance().removeEventFilter(self)
+            self._installed = False
+
+    def eventFilter(self, watched, event):
+        kind = event.type()
+        window = self._window
+        if kind == QEvent.Type.ApplicationStateChange:
+            if QApplication.applicationState() != Qt.ApplicationState.ApplicationActive:
+                window._clear_tab_drag()
+        elif isinstance(watched, QWidget):
+            # Mouse events propagate to parents and pass here once per widget;
+            # the window handlers are idempotent for that reason.
+            if kind == QEvent.Type.MouseMove:
+                window._tab_drag_move(event)
+            elif kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                window._tab_drag_release(event)
+            elif kind == QEvent.Type.KeyPress and event.key() == Qt.Key.Key_Escape and window._drag_pixmap:
+                window._clear_tab_drag()
+                return True
+        return False
+
+
+def _tab_ghost_pixmap(bar, index):
+    """Return a translucent snapshot of one tab to follow the cursor."""
+    source = bar.grab(bar.tabRect(index))
+    ghost = QPixmap(source.size())
+    ghost.setDevicePixelRatio(source.devicePixelRatio())
+    ghost.fill(Qt.GlobalColor.transparent)
+    size = source.deviceIndependentSize()
+    painter = QPainter(ghost)
+    painter.setOpacity(0.8)
+    painter.drawPixmap(0, 0, source)
+    painter.setOpacity(1.0)
+    painter.setPen(QPen(bar.palette().color(QPalette.ColorRole.Highlight), 1))
+    painter.drawRect(QRectF(0.5, 0.5, size.width() - 1, size.height() - 1))
+    painter.end()
+    return ghost
+
+
+class _StyledToolBar(QToolBar):
+    """QToolBar painting subtle group dividers and the segmented mode pill track."""
+
+    # QToolBarLayout takes one uniform margin from the style and refreshes it
+    # only on StyleChange, so QSS padding produced 2px at startup and 10px on
+    # every side after a theme switch. Pin the metrics so every theme and every
+    # switch keeps the same toolbar height (40px with 25px buttons).
+    # The layout assumes a uniform margin (Qt 6.12 places items at x=top,
+    # y=left for unequal margins) and lays out from (0, 0) using only the
+    # contents size, so widget contents margins can only trim the far edges:
+    # use them just to keep the 1px bottom border out of the button area.
+    LAYOUT_MARGIN = 7
+    WIDGET_MARGINS = (0, 0, 0, 1)  # left, top, right, bottom
+    ITEM_SPACING = 3
+
+    def __init__(self, title, theme, parent=None):
+        super().__init__(title, parent)
+        self._theme = theme
+        self._divider_after = ()
+        self._segment_actions = ()
+        self.setMovable(False)
+        self.setFloatable(False)
+        self.setIconSize(QSize(15, 15))
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self._apply_layout_metrics()
+
+    def _apply_layout_metrics(self):
+        self.setContentsMargins(*self.WIDGET_MARGINS)
+        layout = self.layout()
+        if layout is not None:
+            margin = self.LAYOUT_MARGIN
+            layout.setContentsMargins(margin, margin, margin, margin)
+            layout.setSpacing(self.ITEM_SPACING)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.StyleChange:
+            self._apply_layout_metrics()
+
+    def configure_groups(self, divider_after, segment_actions):
+        self._divider_after = tuple(divider_after)
+        self._segment_actions = tuple(segment_actions)
+        self.update()
+
+    def apply_theme(self, theme):
+        self._theme = theme
+        self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        if len(self._segment_actions) >= 2:
+            left = self.widgetForAction(self._segment_actions[0])
+            right = self.widgetForAction(self._segment_actions[-1])
+            if left is not None and right is not None and left.isVisible() and right.isVisible():
+                # Exclude the 18px left group margin on the left segmented button.
+                left_box = left.geometry().adjusted(18, 0, -1, 0)
+                right_box = right.geometry().adjusted(1, 0, 0, 0)
+                track = left_box.united(right_box).adjusted(-3, -2, 3, 2)
+                painter.setBrush(self._theme.seg_bg_color)
+                painter.setPen(QPen(self._theme.seg_border_color, 1))
+                painter.drawRoundedRect(QRectF(track).adjusted(0.5, 0.5, -0.5, -0.5), 9.0, 9.0)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(self._theme.divider_color)
+        for action in self._divider_after:
+            widget = self.widgetForAction(action)
+            if widget is None or not widget.isVisible():
+                continue
+            gap = 10 if self._segment_actions and action is self._segment_actions[-1] else 9
+            rect = widget.geometry()
+            x = rect.right() + gap
+            painter.drawLine(x, rect.top() + 4, x, rect.bottom() - 4)
+        painter.end()
+
+
+class _EditorTabWidget(QTabWidget):
+    """QTabWidget that fills the full tab-strip width with the active theme."""
+
+    def __init__(self, theme, parent=None):
+        super().__init__(parent)
+        self.setObjectName("editorTabs")
+        self._theme = theme
+        self._close_style = TabCloseProxyStyle(theme)
+        self.tabBar().setStyle(self._close_style)
+
+    def apply_theme(self, theme):
+        self._theme = theme
+        self._close_style.set_theme(theme)
+        self.tabBar().update()
+        self.update()
+
+    def paintEvent(self, event):
+        bar = self.tabBar()
+        strip_height = bar.height() if bar is not None and bar.isVisible() else 0
+        if strip_height > 0:
+            painter = QPainter(self)
+            painter.fillRect(QRect(0, 0, self.width(), strip_height), self._theme.tabbar_bg_color)
+            painter.setPen(self._theme.tabbar_border_color)
+            painter.drawLine(0, strip_height - 1, self.width(), strip_height - 1)
+            painter.end()
+        super().paintEvent(event)
+
+
+def _repolish(widget):
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+    widget.update()
+
+
 class EditorWindow(QMainWindow):
     """Own independent viewer sessions until their background workers stop."""
 
-    registered = Signal(object, bool, object, object)
+    registered = Signal(object, bool, object, object, str)
     save_target_prepared = Signal(object)
 
     def __init__(self, workspace=None):
         super().__init__()
-        self.setWindowTitle("Gavi Editor")
+        self._theme = current_theme()
+        apply_application_theme(self._theme)
+        self.setWindowTitle("gaviEditor")
         self.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
         self.resize(1000, 700)
         self.setAcceptDrops(True)
@@ -1931,33 +2929,40 @@ class EditorWindow(QMainWindow):
         self._registry_lock = self.workspace.lock
         self._registration_pool = TrackedExecutor(max_workers=1, thread_name_prefix="gavi-open")
         self._sessions = self.workspace.sessions
+        self._session_connections = {}
         self._retired = []
         self._closing = False
+        self._window_close_in_progress = False
+        self._close_after_save = None
         self._find_dialog = None
         # Split view: ``tabs`` is the primary (left) pane and ``split_tabs``
         # the right pane shown only in split mode. Each session lives in
         # exactly one pane; panes only move widgets and never reopen files.
         self._split = False
         self._pane_parts = {}
+        self._startup_session = None  # untouched launch tab replaced by the first opened file
+        # Tab drag: Qt's movable tab is off because it is drawn inside the tab
+        # bar, which is only as wide as its tabs, so it was clipped as soon as
+        # it passed the last tab. A window-level ghost and insertion marker
+        # handle reordering and moving between panes instead.
         self._dragged_session = None
-        self._drag_start = None
-        self._drag_badge = QLabel(self)
-        self._drag_badge.setObjectName("tabDragBadge")
-        self._drag_badge.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._drag_badge.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Plain)
-        self._drag_badge.setLineWidth(1)
-        self._drag_badge.setMargin(4)
-        self._drag_badge.setAutoFillBackground(True)
-        self._drag_badge.setBackgroundRole(QPalette.ColorRole.ToolTipBase)
-        self._drag_badge.setForegroundRole(QPalette.ColorRole.ToolTipText)
-        self._drag_badge.hide()
-        self._drop_indicator = QFrame(self)
-        self._drop_indicator.setObjectName("tabDropIndicator")
-        self._drop_indicator.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self._drop_indicator.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Plain)
-        self._drop_indicator.setLineWidth(2)
-        self._drop_indicator.setForegroundRole(QPalette.ColorRole.Highlight)
-        self._drop_indicator.hide()
+        self._drag_start = None  # global press position
+        self._drag_hotspot = QPoint()
+        self._drag_pixmap = None  # set once the drag has started
+        self._drag_cursor = False
+        self._drag_tracker = _TabDragTracker(self)
+        self._drag_ghost = QLabel(self)
+        self._drag_ghost.setObjectName("tabDragGhost")
+        self._drag_ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drag_ghost.hide()
+        self._drop_overlay = _TabDropOverlay(self)
+        # Insertion marker is a separate widget so it stays above the ghost.
+        self._drop_marker = QFrame(self)
+        self._drop_marker.setObjectName("tabDropMarker")
+        self._drop_marker.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._drop_marker.setAutoFillBackground(True)
+        self._drop_marker.setBackgroundRole(QPalette.ColorRole.Highlight)
+        self._drop_marker.hide()
         self.tabs = self._new_tabs()
         self.split_tabs = self._new_tabs()
         self._active_tabs = self.tabs
@@ -1979,6 +2984,21 @@ class EditorWindow(QMainWindow):
         file_menu = self.menuBar().addMenu(tr("파일"))
         new_action = self._action(file_menu, tr("새 문서"), "Ctrl+N", self.new_document)
         open_action = self._action(file_menu, tr("열기…"), "Ctrl+O", self.open_dialog)
+        open_action.setIconText(tr("열기"))
+        mode_menu = file_menu.addMenu(tr("파일 열기 방식"))
+        self.open_mode_actions = {}
+        mode_group = QActionGroup(self)
+        mode_group.setExclusive(True)
+        for mode, label in (("ask", tr("매번 선택")), ("read", tr("항상 읽기 모드")),
+                            ("edit", tr("항상 편집 모드"))):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(mode == font_settings().open_mode())
+            action.triggered.connect(lambda _checked=False, mode=mode: self.set_open_mode(mode))
+            mode_group.addAction(action)
+            mode_menu.addAction(action)
+            self.open_mode_actions[mode] = action
+        font_settings().open_mode_changed.connect(self._sync_open_mode_actions)
         save_action = self._action(file_menu, tr("저장"), "Ctrl+S", lambda: self.save_current(False))
         self._action(file_menu, tr("다른 이름으로 저장…"), "Ctrl+Shift+S", lambda: self.save_current(True))
         self._action(file_menu, tr("다른 인코딩으로 사본 저장…"), "", self.export_current)
@@ -1990,7 +3010,8 @@ class EditorWindow(QMainWindow):
         undo_action = self._action(edit_menu, tr("실행 취소"), "Ctrl+Z", lambda: self._edit_current("undo"))
         redo_action = self._action(edit_menu, tr("다시 실행"), "Ctrl+Y", lambda: self._edit_current("redo"))
         search_menu = self.menuBar().addMenu(tr("검색"))
-        self._action(search_menu, tr("찾기…"), "Ctrl+F", self.find_current)
+        find_action = self._action(search_menu, tr("찾기…"), "Ctrl+F", self.find_current)
+        find_action.setIconText(tr("찾기"))
         self._action(search_menu, tr("다음 찾기"), "F3", self.find_next)
         self._action(search_menu, tr("바꾸기…"), "Ctrl+H", self.replace_current_dialog)
         move_menu = self.menuBar().addMenu(tr("이동"))
@@ -1999,10 +3020,19 @@ class EditorWindow(QMainWindow):
         self._action(move_menu, tr("바이트 오프셋…"), "Ctrl+G", lambda: self._call_current("goto_dialog"))
         view_menu = self.menuBar().addMenu(tr("보기"))
         text_action = self._action(view_menu, tr("텍스트 보기"), "", lambda: self._call_current("show_text"))
+        text_action.setIconText(tr("텍스트"))
         table_action = self._action(view_menu, tr("표 보기 (구분자 자동 감지)"), "", lambda: self._table_current(b"auto"))
-        self._action(view_menu, tr("CSV 표 보기"), "", lambda: self._table_current(b","))
-        self._action(view_menu, tr("TSV 표 보기"), "", lambda: self._table_current(b"\t"))
+        table_action.setIconText(tr("표 보기"))
+        self._table_actions = (
+            table_action,
+            self._action(view_menu, tr("CSV 표 보기"), "", lambda: self._table_current(b",")),
+            self._action(view_menu, tr("TSV 표 보기"), "", lambda: self._table_current(b"\t")),
+        )
         self._action(view_menu, tr("선택한 셀 전체 보기…"), "", lambda: self._call_current("show_csv_cell"))
+        self.markdown_action = self._action(view_menu, tr("Markdown 미리보기"), "Ctrl+Shift+M",
+                                            self.toggle_markdown_current)
+        self.markdown_action.setCheckable(True)
+        self.markdown_action.setIconText(tr("미리보기"))
         self._action(view_menu, tr("다른 인코딩으로 다시 열기…"), "", self.reopen_encoding_current)
         self._action(view_menu, tr("현재 인코딩으로 다시 열기"), "", self.reopen_same_encoding)
         view_menu.addSeparator()
@@ -2012,6 +3042,19 @@ class EditorWindow(QMainWindow):
         self.line_numbers_action.toggled.connect(font_settings().set_line_numbers)
         font_settings().line_numbers_changed.connect(self.line_numbers_action.setChecked)
         view_menu.addAction(self.line_numbers_action)
+        tab_menu = view_menu.addMenu(tr("탭 너비"))
+        self.tab_width_actions = {}
+        tab_group = QActionGroup(self)
+        tab_group.setExclusive(True)
+        for width in TAB_WIDTHS:
+            action = QAction(tr("공백 {count}칸", count=width), self)
+            action.setCheckable(True)
+            action.setChecked(width == font_settings().tab_width())
+            action.triggered.connect(lambda _checked=False, width=width: font_settings().set_tab_width(width))
+            tab_group.addAction(action)
+            tab_menu.addAction(action)
+            self.tab_width_actions[width] = action
+        font_settings().tab_width_changed.connect(self._sync_tab_width_actions)
         view_menu.addSeparator()
         self.split_action = QAction(tr("좌우 분할 화면"), self)
         self.split_action.setIconText(tr("분할"))
@@ -2022,6 +3065,21 @@ class EditorWindow(QMainWindow):
         self._action(view_menu, tr("현재 탭을 반대쪽 화면으로 이동"), "", self.move_current_to_other_side)
         self._action(view_menu, tr("분할 비율 5:5로 맞추기"), "", self.equalize_split)
         view_menu.addSeparator()
+        theme_menu = view_menu.addMenu(tr("테마"))
+        self.theme_actions = {}
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        active_theme = font_settings().theme()
+        for code in THEME_ORDER:
+            action = QAction(tr(THEME_LABELS[code]), self)
+            action.setCheckable(True)
+            action.setChecked(code == active_theme)
+            action.triggered.connect(lambda _checked=False, code=code: self.choose_theme(code))
+            theme_group.addAction(action)
+            theme_menu.addAction(action)
+            self.theme_actions[code] = action
+        font_settings().theme_changed.connect(self._on_theme_changed)
+        self._theme_connected = True
         language_menu = view_menu.addMenu(tr("언어 (Language)"))
         self.language_actions = {}
         group = QActionGroup(self)
@@ -2051,13 +3109,56 @@ class EditorWindow(QMainWindow):
         self._action(tools_menu, tr("편집 문서 줄바꿈 변환…"), "", self.normalize_current_newlines)
         self._action(tools_menu, tr("편집 문서 인코딩을 바꿔 저장…"), "", self.save_current_with_encoding)
         help_menu = self.menuBar().addMenu(tr("도움말"))
-        self._action(help_menu, tr("Gavi Editor 정보"), "", self.show_about)
-        toolbar = self.addToolBar(tr("주요 기능"))
+        self._action(help_menu, tr("gaviEditor 정보"), "", self.show_about)
+        toolbar = _StyledToolBar(tr("주요 기능"), self._theme, self)
         toolbar.setObjectName("mainToolbar")
-        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
-        for action in (new_action, open_action, save_action, undo_action, redo_action, text_action, table_action,
-                       self.split_action):
+        self.addToolBar(toolbar)
+        self._toolbar = toolbar
+        self._text_action = text_action
+        self._table_action = table_action
+        self._toolbar_icons = (
+            (new_action, "new"),
+            (open_action, "open"),
+            (save_action, "save"),
+            (undo_action, "undo"),
+            (redo_action, "redo"),
+            (text_action, "text"),
+            (table_action, "table"),
+            (self.markdown_action, "markdown"),
+            (self.split_action, "split"),
+            (find_action, "search"),
+        )
+        for action, _icon_name in self._toolbar_icons:
+            if action is text_action:
+                spacer = QWidget(toolbar)
+                spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+                toolbar.addWidget(spacer)
+            shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            label = action.text()
+            action.setToolTip(tr("{label} ({shortcut})", label=label, shortcut=shortcut) if shortcut else label)
             toolbar.addAction(action)
+        for action in (undo_action, redo_action):
+            button = toolbar.widgetForAction(action)
+            if button is not None:
+                button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+                button.setProperty("iconOnly", True)
+        for action in (undo_action, self.split_action):
+            button = toolbar.widgetForAction(action)
+            if button is not None:
+                button.setProperty("groupStart", True)
+        text_button = toolbar.widgetForAction(text_action)
+        if text_button is not None:
+            text_button.setProperty("segPos", "left")
+        table_button = toolbar.widgetForAction(table_action)
+        if table_button is not None:
+            table_button.setProperty("segPos", "middle")
+        markdown_button = toolbar.widgetForAction(self.markdown_action)
+        if markdown_button is not None:
+            markdown_button.setProperty("segPos", "right")
+        segments = (text_action, table_action, self.markdown_action)
+        toolbar.configure_groups((save_action, self.markdown_action), segments)
+        self._apply_toolbar_icons(self._theme)
+        self._sync_toolbar_mode()
         self._action(self, tr("다음 탭"), "Ctrl+Tab", lambda: self._switch_tab(1))
         self._action(self, tr("이전 탭"), "Ctrl+Shift+Tab", lambda: self._switch_tab(-1))
 
@@ -2069,13 +3170,14 @@ class EditorWindow(QMainWindow):
         return action
 
     def _new_tabs(self):
-        tabs = QTabWidget()
-        tabs.setMovable(True)
+        tabs = _EditorTabWidget(self._theme)
+        tabs.setMovable(False)  # reordering is done by the window's tab drag
         tabs.setTabsClosable(True)
         tabs.tabBar().installEventFilter(self)
         tabs.tabCloseRequested.connect(lambda index, tabs=tabs: self.close_tab(index, tabs))
-        tabs.tabBarDoubleClicked.connect(lambda index, tabs=tabs: self.close_tab(index, tabs))
+        tabs.tabBarDoubleClicked.connect(lambda index, tabs=tabs: self.detach_tab(index, tabs))
         tabs.tabBarClicked.connect(lambda _index, tabs=tabs: self._set_active_tabs(tabs))
+        tabs.currentChanged.connect(lambda _index: self._sync_toolbar_mode())
         return tabs
 
     def _pane_frame(self, tabs):
@@ -2086,9 +3188,11 @@ class EditorWindow(QMainWindow):
         # The marker keeps a fixed height in split mode; only its color changes
         # with the active pane so switching panes never resizes a viewer.
         marker = QFrame(frame)
+        marker.setObjectName("paneMarker")
         marker.setFixedHeight(2)
         marker.setAutoFillBackground(True)
         hint = QLabel(tr("파일을 열거나 이곳에 끌어 놓으세요."), frame)
+        hint.setObjectName("emptyPaneHint")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         hint.setEnabled(False)
         hint.installEventFilter(self)
@@ -2104,8 +3208,12 @@ class EditorWindow(QMainWindow):
             tabs.setVisible(not empty)
             hint.setVisible(empty)
             marker.setVisible(self._split)
-            marker.setBackgroundRole(QPalette.ColorRole.Highlight if tabs is self._active_tabs
-                                     else QPalette.ColorRole.Midlight)
+            is_active = tabs is self._active_tabs
+            marker.setBackgroundRole(QPalette.ColorRole.Highlight if is_active else QPalette.ColorRole.Midlight)
+            if marker.property("activePane") != is_active:
+                marker.setProperty("activePane", is_active)
+                _repolish(marker)
+        self._sync_toolbar_mode()
 
     def is_split(self):
         return self._split
@@ -2134,6 +3242,17 @@ class EditorWindow(QMainWindow):
             self._active_tabs = tabs
             self._update_panes()
 
+    def _activate_empty_pane(self, tabs):
+        """Make an empty pane active and move keyboard focus into it.
+
+        The pane's hint label cannot take focus, so without this the focus
+        stays in the other pane's text: typing would go there, and clicking
+        that text again would not emit focusChanged to reactivate its pane.
+        """
+        self._set_active_tabs(tabs)
+        if tabs is self._active_tabs and tabs.count() == 0:
+            self._pane_parts[tabs][0].setFocus(Qt.FocusReason.OtherFocusReason)
+
     def _focus_changed(self, _old, new):
         if new is None or self._closing:
             return
@@ -2146,79 +3265,161 @@ class EditorWindow(QMainWindow):
         if event.type() == QEvent.Type.MouseButtonPress:
             for tabs, (_frame, _marker, hint) in self._pane_parts.items():
                 if watched is hint:
-                    self._set_active_tabs(tabs)
+                    self._activate_empty_pane(tabs)
                 elif watched is tabs.tabBar() and event.button() == Qt.MouseButton.LeftButton:
-                    index = watched.tabAt(event.position().toPoint())
-                    self._dragged_session = tabs.widget(index) if index >= 0 else None
-                    self._drag_start = event.position().toPoint() if self._dragged_session is not None else None
-        elif event.type() == QEvent.Type.MouseMove and self._dragged_session is not None:
-            for tabs in self._pane_parts:
-                if watched is tabs.tabBar():
-                    if not (event.buttons() & Qt.MouseButton.LeftButton):
-                        self._clear_tab_drag(watched)
-                    else:
-                        point = event.position().toPoint()
-                        if self._drag_badge.isVisible() or (
-                                self._drag_start is not None
-                                and (point - self._drag_start).manhattanLength() >= QApplication.startDragDistance()):
-                            self._update_tab_drag(watched, tabs, watched.mapTo(self, point))
-                    break
-        elif event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
-            for tabs in self._pane_parts:
-                if watched is tabs.tabBar():
-                    session = self._dragged_session
-                    self._clear_tab_drag(watched)
-                    if session is not None and self._split:
-                        self._drop_tab_at(session, tabs, watched.mapTo(self, event.position().toPoint()))
-                    break
+                    self._clear_tab_drag()
+                    point = event.position().toPoint()
+                    index = watched.tabAt(point)
+                    if index >= 0:
+                        self._dragged_session = tabs.widget(index)
+                        self._drag_start = event.globalPosition().toPoint()
+                        self._drag_hotspot = point - watched.tabRect(index).topLeft()
+                        self._drag_tracker.start()
         return super().eventFilter(watched, event)
 
-    def _update_tab_drag(self, bar, source, pos):
-        index = source.indexOf(self._dragged_session)
-        if index < 0:
-            self._clear_tab_drag(bar)
+    def _tab_drag_move(self, event):
+        if self._dragged_session is None:
             return
-        bar.setCursor(Qt.CursorShape.ClosedHandCursor)
-        self._drag_badge.setText(source.tabText(index))
-        self._drag_badge.adjustSize()
-        x = min(max(0, pos.x() + 14), max(0, self.width() - self._drag_badge.width()))
-        y = min(max(0, pos.y() + 14), max(0, self.height() - self._drag_badge.height()))
-        self._drag_badge.move(x, y)
-        self._drag_badge.raise_()
-        self._drag_badge.show()
-        target = self._tabs_at(pos) if self._split else None
-        if target is not None and target is not source:
-            frame = self._pane_parts[target][0]
-            top_left = frame.mapTo(self, frame.rect().topLeft())
-            self._drop_indicator.setGeometry(top_left.x(), top_left.y(), frame.width(), frame.height())
-            self._drop_indicator.raise_()
-            self._drop_indicator.show()
-            self._drag_badge.raise_()
-        else:
-            self._drop_indicator.hide()
+        if not (event.buttons() & Qt.MouseButton.LeftButton):
+            self._clear_tab_drag()  # the release was lost
+            return
+        source = self.tabs_of(self._dragged_session)
+        if source is None:
+            self._clear_tab_drag()
+            return
+        global_pos = event.globalPosition().toPoint()
+        if self._drag_pixmap is None:
+            if (global_pos - self._drag_start).manhattanLength() < QApplication.startDragDistance():
+                return
+            self._drag_pixmap = _tab_ghost_pixmap(source.tabBar(), source.indexOf(self._dragged_session))
+            self._drag_ghost.setPixmap(self._drag_pixmap)
+            self._drag_ghost.adjustSize()
+            QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
+            self._drag_cursor = True
+        self._update_tab_drag(source, self.mapFromGlobal(global_pos))
 
-    def _clear_tab_drag(self, bar=None):
+    def _tab_drag_release(self, event):
+        session, started = self._dragged_session, self._drag_pixmap is not None
+        self._clear_tab_drag()
+        source = self.tabs_of(session)
+        if started and source is not None:
+            self._drop_tab_at(session, source, self.mapFromGlobal(event.globalPosition().toPoint()))
+
+    def _update_tab_drag(self, source, pos):
+        ghost = self._drag_ghost
+        top_left = pos - self._drag_hotspot
+        ghost.move(min(max(0, top_left.x()), max(0, self.width() - ghost.width())),
+                   min(max(0, top_left.y()), max(0, self.height() - ghost.height())))
+        overlay, marker = self._drop_overlay, self._drop_marker
+        target, index = self._drop_target(self._dragged_session, source, pos)
+        if target is not None and target is not source:
+            if self._split:
+                frame = self._pane_parts[target][0]
+                overlay.setGeometry(QRect(frame.mapTo(self, QPoint(0, 0)), frame.size()))
+            else:
+                # Preview where the tab lands once the window splits 5:5.
+                frame = self._pane_parts[source][0]
+                half = frame.width() // 2
+                overlay.setGeometry(QRect(frame.mapTo(self, QPoint(half, 0)),
+                                          frame.size().shrunkBy(QMargins(half, 0, 0, 0))))
+            overlay.raise_()
+            overlay.show()
+        else:
+            overlay.hide()
+        ghost.raise_()
+        ghost.show()
+        marker_rect = self._insert_marker(target, index) if target is not None else None
+        if marker_rect is None:
+            marker.hide()
+        else:
+            marker.setGeometry(marker_rect)
+            marker.raise_()
+            marker.show()
+
+    def _drop_target(self, session, source, pos):
+        """Return (pane, insertion index) for a drop at pos, or (None, None).
+
+        On the other pane the tab goes to the pointed slot of its bar, or to
+        the end when dropped on the document area. On the source pane only a
+        drop near its own bar reorders; anywhere else cancels. Without a split,
+        the right third of the document area splits the window and puts the
+        tab on the new right pane.
+        """
+        if self._split_zone(session, source, pos):
+            return self.split_tabs, 0
+        target = self._tabs_at(pos)
+        if target is None:
+            return None, None
+        bar = target.tabBar()
+        on_bar = target.isVisible() and bar.isVisible()
+        if on_bar:
+            bar_pos = bar.mapFrom(self, pos)
+            slack = bar.height() // 2 if target is source else 0
+            on_bar = -slack <= bar_pos.y() <= bar.height() + slack
+        index = bar.count()
+        if on_bar:
+            index = next((candidate for candidate in range(bar.count())
+                          if bar_pos.x() < bar.tabRect(candidate).center().x()), bar.count())
+        if target is source:
+            current = source.indexOf(session)
+            if not on_bar or index in (current, current + 1):
+                return None, None  # nowhere to go, or the same place
+        return target, index
+
+    def _split_zone(self, session, source, pos):
+        """True over the right third of the document area of an unsplit window."""
+        if self._split or source is not self.tabs or source.count() < 2 or source.indexOf(session) < 0:
+            return False
+        frame = self._pane_parts[source][0]
+        local = frame.mapFrom(self, pos)
+        bar = source.tabBar()
+        document_top = bar.mapTo(frame, QPoint(0, bar.height())).y()
+        return (frame.rect().contains(local) and local.y() >= document_top
+                and local.x() >= frame.width() - frame.width() // 3)
+
+    def _insert_marker(self, target, index):
+        """Vertical bar in window coordinates where the tab would be inserted."""
+        bar = target.tabBar()
+        if not (target.isVisible() and bar.isVisible() and bar.count()):
+            return None
+        x = bar.tabRect(bar.count() - 1).right() + 1 if index >= bar.count() else bar.tabRect(index).left()
+        top = bar.mapTo(self, QPoint(x, 0))
+        frame = self._pane_parts[target][0]
+        left_edge = frame.mapTo(self, QPoint(0, 0)).x()
+        left = min(max(left_edge, top.x() - 1), left_edge + frame.width() - 3)
+        return QRect(left, top.y(), 3, bar.height())
+
+    def _clear_tab_drag(self):
+        self._drag_tracker.stop()
+        if self._drag_cursor:
+            QApplication.restoreOverrideCursor()
+            self._drag_cursor = False
         self._dragged_session = None
         self._drag_start = None
-        if bar is not None:
-            bar.unsetCursor()
-        self._drag_badge.hide()
-        self._drop_indicator.hide()
+        self._drag_pixmap = None
+        self._drag_ghost.hide()
+        self._drop_overlay.hide()
+        self._drop_marker.hide()
+
+    def changeEvent(self, event):
+        # A drag whose release went to another window must not leave the ghost.
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self._clear_tab_drag()
+        super().changeEvent(event)
 
     def _drop_tab_at(self, session, source, pos):
-        target = self._tabs_at(pos)
-        if target is None or target is source:
+        target, index = self._drop_target(session, source, pos)
+        if target is None:
             return False
-        bar = target.tabBar()
-        index = None
-        if target.isVisible() and bar.isVisible():
-            bar_pos = bar.mapFrom(self, pos)
-            if 0 <= bar_pos.y() <= bar.height():
-                for candidate in range(bar.count()):
-                    rect = bar.tabRect(candidate)
-                    if bar_pos.x() < rect.center().x():
-                        index = candidate
-                        break
+        if target is self.split_tabs and not self._split:
+            # Splitting moves the current tab to the new right pane.
+            source.setCurrentWidget(session)
+            self.set_split(True)
+            return self.tabs_of(session) is self.split_tabs
+        if target is source:
+            current = source.indexOf(session)
+            source.tabBar().moveTab(current, index - 1 if index > current else index)
+            return True
         return self._move_session(session, target, index=index)
 
     def _tabs_at(self, pos):
@@ -2230,6 +3431,7 @@ class EditorWindow(QMainWindow):
 
     def set_split(self, enabled):
         """Show two panes side by side at 5:5, or merge them back into one."""
+        self._startup_session = None
         enabled = bool(enabled)
         if enabled != self._split:
             if enabled:
@@ -2239,7 +3441,7 @@ class EditorWindow(QMainWindow):
                 if self.tabs.count() > 1:
                     self._move_session(self.tabs.currentWidget(), self.split_tabs)
                 else:
-                    self._set_active_tabs(self.split_tabs)
+                    self._activate_empty_pane(self.split_tabs)
             else:
                 current = self.current_session()
                 while self.split_tabs.count():
@@ -2303,8 +3505,85 @@ class EditorWindow(QMainWindow):
                 widget.setFocus()
                 return
 
+    def choose_theme(self, code):
+        """Apply and save one of the four UI themes immediately."""
+        settings = font_settings()
+        if not settings.set_theme(code):
+            return
+        if not settings.flush():
+            QMessageBox.warning(self, tr("테마"), tr("설정 파일에 저장하지 못했습니다.\n{path}",
+                                                     path=settings.last_save_error))
+
+    def _on_theme_changed(self, code):
+        if self._closing:
+            return
+        action = self.theme_actions.get(code)
+        if action is not None and not action.isChecked():
+            action.setChecked(True)
+        self._apply_theme(get_theme(code))
+
+    def _apply_theme(self, theme):
+        self._theme = theme
+        apply_application_theme(theme)
+        apply_window_chrome(self, theme)
+        if hasattr(self, "_toolbar"):
+            self._toolbar.apply_theme(theme)
+            self._apply_toolbar_icons(theme)
+            self._sync_toolbar_mode()
+        self.tabs.apply_theme(theme)
+        self.split_tabs.apply_theme(theme)
+        for _frame, marker, _hint in self._pane_parts.values():
+            _repolish(marker)
+        for tabs in (self.tabs, self.split_tabs):
+            for index in range(tabs.count()):
+                session = tabs.widget(index)
+                if session is not None:
+                    session.apply_theme(theme)
+
+    def _apply_toolbar_icons(self, theme):
+        for action, icon_name in self._toolbar_icons:
+            if action in (self._text_action, self._table_action, self.markdown_action):
+                continue
+            active = theme.accent if action is self.split_action else None
+            action.setIcon(toolbar_icon(icon_name, theme.toolbar_text, active, theme.disabled_text))
+
+    def toggle_markdown_current(self):
+        session = self.current_session()
+        if session is not None:
+            session.toggle_markdown_preview()
+        self._sync_toolbar_mode()
+
+    def _sync_toolbar_mode(self):
+        if not hasattr(self, "_toolbar"):
+            return
+        session = self.current_session()
+        is_markdown = session is not None and session.markdown_preview_active()
+        self.markdown_action.setChecked(is_markdown)
+        self.markdown_action.setEnabled(session is not None and session.supports_markdown_preview())
+        is_csv = session is not None and session.csv_view is not None
+        table_supported = session is not None and session.supports_table_view()
+        for action in self._table_actions:
+            action.setEnabled(table_supported)
+        theme = self._theme
+        for action, icon_name, active in (
+            (self._text_action, "text", not is_csv and not is_markdown),
+            (self._table_action, "table", is_csv),
+            (self.markdown_action, "markdown", is_markdown),
+        ):
+            color = theme.seg_active_text if active else theme.muted
+            action.setIcon(toolbar_icon(icon_name, color, disabled_hex=theme.disabled_text))
+            button = self._toolbar.widgetForAction(action)
+            if button is not None and button.property("segActive") != active:
+                button.setProperty("segActive", active)
+                _repolish(button)
+        self._toolbar.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_window_chrome(self, self._theme)
+
     def show_about(self):
-        QMessageBox.about(self, "Gavi Editor", tr("Gavi Editor\n대용량 텍스트 편집기 · Phase 2 개발 중"))
+        QMessageBox.about(self, "gaviEditor", tr("gaviEditor\n대용량 텍스트 편집기"))
 
     def choose_language(self, code):
         """Save the UI language; the running windows keep theirs until restart."""
@@ -2321,6 +3600,45 @@ class EditorWindow(QMainWindow):
         action = self.language_actions.get(code)
         if action is not None:
             action.setChecked(True)
+
+    def set_open_mode(self, mode):
+        settings = font_settings()
+        if settings.set_open_mode(mode) and not settings.flush():
+            QMessageBox.warning(self, tr("파일 열기 방식"), tr("설정 파일에 저장하지 못했습니다.\n{path}",
+                                                           path=settings.last_save_error))
+
+    def _sync_open_mode_actions(self, mode):
+        action = self.open_mode_actions.get(mode)
+        if action is not None:
+            action.setChecked(True)
+
+    def _sync_tab_width_actions(self, width):
+        action = self.tab_width_actions.get(width)
+        if action is not None:
+            action.setChecked(True)
+
+    def _choose_open_mode(self):
+        mode = font_settings().open_mode()
+        if mode != "ask":
+            return mode
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle(tr("파일 열기 방식"))
+        dialog.setIcon(QMessageBox.Icon.Question)
+        dialog.setText(tr("파일을 어떤 모드로 열까요?"))
+        dialog.setInformativeText(tr("이미 열린 파일은 기존 탭으로 이동합니다."))
+        read_button = dialog.addButton(tr("읽기 모드"), QMessageBox.ButtonRole.ActionRole)
+        edit_button = dialog.addButton(tr("편집 모드"), QMessageBox.ButtonRole.ActionRole)
+        cancel_button = dialog.addButton(tr("취소"), QMessageBox.ButtonRole.RejectRole)
+        dialog.setDefaultButton(read_button)
+        dialog.setEscapeButton(cancel_button)
+        remember = QCheckBox(tr("다시는 묻지 않기"), dialog)
+        dialog.setCheckBox(remember)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        mode = "read" if clicked is read_button else "edit" if clicked is edit_button else None
+        if mode is not None and remember.isChecked():
+            self.set_open_mode(mode)
+        return mode
 
     def show_font_dialog(self):
         from .font_dialog import FontSettingsDialog
@@ -2341,7 +3659,8 @@ class EditorWindow(QMainWindow):
 
         if self._find_dialog is None:
             self._find_dialog = FindReplaceDialog(self)
-        self._find_dialog.open_with_text(session._search_text, focus_replace=focus_replace)
+        self._find_dialog.open_with_text(session._search_text, focus_replace=focus_replace,
+                                         case_sensitive=session._search_case_sensitive)
         return self._find_dialog
 
     def replace_current_dialog(self):
@@ -2363,27 +3682,26 @@ class EditorWindow(QMainWindow):
             return
         self.show_find_dialog(focus_replace=False)
 
-    def find_with_text(self, text):
+    def find_with_text(self, text, *, case_sensitive=True):
         session = self.current_session()
         if session is not None and text:
-            session.search(text)
+            session.search(text, repeat=True, case_sensitive=case_sensitive)
 
-    def select_all_matches_current(self, text):
+    def select_all_matches_current(self, text, *, case_sensitive=True):
         session = self.current_session()
         if session is not None and text:
-            session.select_all_matches(text)
+            session.select_all_matches(text, case_sensitive=case_sensitive)
 
-    def replace_current(self, find_text, replace_text):
+    def replace_current(self, find_text, replace_text, *, case_sensitive=True):
         session = self.current_session()
         if session is not None and find_text:
-            session.replace_one(find_text, replace_text)
+            session.replace_one(find_text, replace_text, case_sensitive=case_sensitive)
 
-    def replace_all_current(self, find_text, replace_text):
+    def replace_all_current(self, find_text, replace_text, *, case_sensitive=True):
         session = self.current_session()
-        if session is None or not find_text or session.edit_saving:
-            return False
-        if session.edit_controller is None:
-            QMessageBox.warning(self, tr("바꾸기"), tr("편집 모드(Ctrl+E)에서 바꾸기를 사용할 수 있습니다."))
+        # Check (and warn) before creating the progress dialog: its timer
+        # would otherwise show it while a modal warning is open.
+        if session is None or not find_text or session.replace_blocked():
             return False
         try:
             from gavi_core import SaveControl
@@ -2395,45 +3713,19 @@ class EditorWindow(QMainWindow):
             QMessageBox.warning(self, tr("바꾸기 오류"), tr("편집 엔진을 사용할 수 없습니다."))
             return False
         conversion_control = ExportProgress()
-        progress = QProgressDialog(tr("모두 바꾸는 중…"), tr("취소"), 0, 1000, self)
-        progress.setWindowModality(Qt.WindowModality.NonModal)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setMinimumDuration(250)
-        progress.canceled.connect(conversion_control.cancel)
-        progress.canceled.connect(edit_control.cancel)
-        timer = QTimer(progress)
-        timer.setInterval(100)
-
-        def update_progress():
-            if edit_control.total:
-                value = 500 + edit_control.done * 500 // edit_control.total
-            else:
-                value = conversion_control.done * 500 // max(1, conversion_control.total)
-            progress.setValue(min(1000, value))
-
-        timer.timeout.connect(update_progress)
-
-        def finished(_count, _next_found, _error):
-            timer.stop()
-            session.edit_replaced.disconnect(finished)
-            progress.close()
-            progress.deleteLater()
-
-        session.edit_replaced.connect(finished)
-        if session.replace_all(find_text, replace_text, conversion_control, edit_control):
-            timer.start()
-            return True
-        session.edit_replaced.disconnect(finished)
-        progress.deleteLater()
-        return False
+        return _run_with_progress(
+            self, tr("모두 바꾸는 중…"), session.edit_replaced,
+            lambda: session.replace_all(find_text, replace_text, conversion_control, edit_control,
+                                        case_sensitive=case_sensitive),
+            (conversion_control, edit_control),
+            lambda: _two_stage_progress(conversion_control, edit_control))
 
     def find_next(self):
         session = self.current_session()
         if session is None:
             return
         if session._search_text:
-            session.search(session._search_text, repeat=True)
+            session.search(session._search_text, repeat=True, case_sensitive=session._search_case_sensitive)
         else:
             self.find_current()
 
@@ -2444,7 +3736,7 @@ class EditorWindow(QMainWindow):
 
     def _table_current(self, separator):
         session = self.current_session()
-        if session is not None and not session.edit_saving:
+        if session is not None and session.supports_table_view() and not session.edit_saving:
             session.start_csv(separator)
 
     def _reopen_allowed(self, session):
@@ -2484,9 +3776,7 @@ class EditorWindow(QMainWindow):
     def start_edit_current(self):
         session = self.current_session()
         if session is not None:
-            with self._registry_lock:
-                documents = list(self.registry)
-            document = next((doc for doc in documents if self._sessions.get(doc.id) is session), None)
+            document = self._document_of(session)
             if document is not None and document.path is not None and session.reader is None:
                 QMessageBox.warning(self, tr("편집"), tr("파일 열기가 끝난 뒤 편집을 시작하세요."))
                 return
@@ -2499,9 +3789,7 @@ class EditorWindow(QMainWindow):
         if session.csv_view is not None and not session.csv_view.commit_editor():
             QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 저장하세요."))
             return False
-        with self._registry_lock:
-            documents = list(self.registry)
-        document = next((doc for doc in documents if self._sessions.get(doc.id) is session), None)
+        document = self._document_of(session)
         if document is None:
             return False
         path = document.path
@@ -2529,7 +3817,7 @@ class EditorWindow(QMainWindow):
             show_timer.start(250)
             session.edit_pending += 1
             session.edit_saving = True
-            session.edit_canvas.setEnabled(False)
+            session._set_edit_canvas_enabled(False)
             if session.csv_view is not None:
                 session.csv_view.setEnabled(False)
 
@@ -2550,7 +3838,7 @@ class EditorWindow(QMainWindow):
             except RuntimeError:
                 session.edit_pending -= 1
                 session.edit_saving = False
-                session.edit_canvas.setEnabled(True)
+                session._set_edit_canvas_enabled(True)
                 if session.csv_view is not None:
                     session.csv_view.setEnabled(True)
                 progress.deleteLater()
@@ -2567,22 +3855,26 @@ class EditorWindow(QMainWindow):
         progress.deleteLater()
         session.edit_pending = max(0, session.edit_pending - 1)
         session.edit_saving = False
-        session.edit_canvas.setEnabled(True)
+        session._set_edit_canvas_enabled(True)
         if session.csv_view is not None:
             session.csv_view.setEnabled(True)
         if cancelled.is_set():
+            self._cancel_pending_window_close(session)
             return
         if error:
+            self._cancel_pending_window_close(session)
             QMessageBox.warning(self, tr("저장 오류"), error)
             return
         if overwrite is not None and QMessageBox.question(
                 self, tr("덮어쓰기"), tr("이미 존재하는 파일을 덮어쓰시겠습니까?\n{path}", path=path),
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            self._cancel_pending_window_close(session)
             return
         from gavi_core import SaveControl
 
-        self._start_save(session, document, path, close_after, overwrite, SaveControl)
+        if not self._start_save(session, document, path, close_after, overwrite, SaveControl):
+            self._cancel_pending_window_close(session)
 
     def _start_save(self, session, document, path, close_after, overwrite, SaveControl):
 
@@ -2677,8 +3969,7 @@ class EditorWindow(QMainWindow):
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
                 return False
-            with self._registry_lock:
-                document = next((doc for doc in self.registry if self._sessions.get(doc.id) is session), None)
+            document = self._document_of(session)
             if document is None:
                 return False
         else:
@@ -2778,38 +4069,11 @@ class EditorWindow(QMainWindow):
             QMessageBox.warning(self, tr("변환 오류"), tr("편집 엔진을 사용할 수 없습니다."))
             return False
         conversion_control = ExportProgress()
-        progress = QProgressDialog(tr("줄바꿈 변환 중…"), tr("취소"), 0, 1000, self)
-        progress.setWindowModality(Qt.WindowModality.NonModal)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.setMinimumDuration(250)
-        progress.canceled.connect(conversion_control.cancel)
-        progress.canceled.connect(edit_control.cancel)
-        timer = QTimer(progress)
-        timer.setInterval(100)
-
-        def update_progress():
-            if edit_control.total:
-                value = 500 + edit_control.done * 500 // edit_control.total
-            else:
-                value = conversion_control.done * 500 // max(1, conversion_control.total)
-            progress.setValue(min(1000, value))
-
-        timer.timeout.connect(update_progress)
-
-        def finished(_path, _error):
-            timer.stop()
-            session.edit_exported.disconnect(finished)
-            progress.close()
-            progress.deleteLater()
-
-        session.edit_exported.connect(finished)
-        if session.normalize_edit_newlines(endings[chosen], conversion_control, edit_control):
-            timer.start()
-            return True
-        session.edit_exported.disconnect(finished)
-        progress.deleteLater()
-        return False
+        return _run_with_progress(
+            self, tr("줄바꿈 변환 중…"), session.edit_exported,
+            lambda: session.normalize_edit_newlines(endings[chosen], conversion_control, edit_control),
+            (conversion_control, edit_control),
+            lambda: _two_stage_progress(conversion_control, edit_control))
 
     def save_current_with_encoding(self):
         session = self.current_session()
@@ -2818,8 +4082,7 @@ class EditorWindow(QMainWindow):
         if session.csv_view is not None and not session.csv_view.commit_editor():
             QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 저장하세요."))
             return False
-        with self._registry_lock:
-            document = next((doc for doc in self.registry if self._sessions.get(doc.id) is session), None)
+        document = self._document_of(session)
         if document is None or document.path is None:
             QMessageBox.warning(self, tr("인코딩 변환"), tr("먼저 문서를 저장해 파일 경로를 지정하세요."))
             return False
@@ -2890,8 +4153,17 @@ class EditorWindow(QMainWindow):
 
     def open_dialog(self):
         paths, _ = QFileDialog.getOpenFileNames(self, tr("파일 열기"))
+        self.open_paths(paths)
+
+    def open_paths(self, paths, tabs=None):
+        if not paths or self._closing:
+            return False
+        mode = self._choose_open_mode()
+        if mode is None:
+            return False
         for path in paths:
-            self.open_file(path)
+            self.open_file(path, tabs, mode)
+        return True
 
     def new_window(self):
         window = EditorWindow(self.workspace)
@@ -2899,6 +4171,7 @@ class EditorWindow(QMainWindow):
         return window
 
     def new_document(self):
+        self._startup_session = None
         with self._registry_lock:
             document = self.registry.new()
         session = self._create_session(document, tr("새 문서"), self._active_tabs)
@@ -2906,8 +4179,34 @@ class EditorWindow(QMainWindow):
         session.viewer.show_page(Page(0, ("",), 0, False, True))
         session.statusBar().showMessage(tr("새 문서 | 읽기 전용: 편집 준비 중"))
         session.begin_edit()
+        return session
 
-    def open_file(self, path, tabs=None):
+    def open_startup_document(self):
+        """Open the blank tab shown at launch; the first opened file replaces it while untouched."""
+        self._startup_session = self.new_document()
+
+    def _replace_startup_document(self):
+        """Close the untouched launch tab once a file has actually opened."""
+        session = self._startup_session
+        if session is None or self._closing:
+            return
+        if self.tabs_of(session) is None or session.edit_dirty:
+            self._startup_session = None
+            return
+        if session.edit_pending:
+            # Edit setup is still running; closing now could cut it off.
+            QTimer.singleShot(50, self._replace_startup_document)
+            return
+        self._startup_session = None
+        for document_id, owner in self._sessions.items():
+            if owner is session:
+                with self._registry_lock:
+                    document = next((item for item in self.registry if item.id == document_id), None)
+                if document is not None and document.path is None and not document.modified:
+                    self._close_document(document)
+                return
+
+    def open_file(self, path, tabs=None, mode="read"):
         if self._closing:
             return
         # Keep the pane chosen when opening started; registration is async.
@@ -2931,12 +4230,12 @@ class EditorWindow(QMainWindow):
                             return
                         break
             except (OSError, ValueError, RuntimeError) as exc:
-                self.registered.emit(None, False, error_text(exc), tabs)
+                self.registered.emit(None, False, error_text(exc), tabs, mode)
             else:
-                self.registered.emit(document, created, None, tabs)
+                self.registered.emit(document, created, None, tabs, mode)
         self._registration_pool.submit(register)
 
-    def _registered(self, document, created, error, tabs=None):
+    def _registered(self, document, created, error, tabs, mode):
         if self._closing:
             if created:
                 with self._registry_lock:
@@ -2959,29 +4258,73 @@ class EditorWindow(QMainWindow):
             else:
                 # A previous registration may have been closed after this
                 # lookup but before its queued result reached the UI thread.
-                self.open_file(document.path, tabs)
+                self.open_file(document.path, tabs, mode)
             return
         session = self._create_session(document, document.path.name, tabs)
+        if self._startup_session is not None:
+            # Wait for the open to succeed: a failed open closes its own tab,
+            # and the window must not be left without the launch tab.
+            session.file_opened.connect(self._replace_startup_document)
+        if mode == "edit":
+            def start_edit_after_open():
+                session.file_opened.disconnect(start_edit_after_open)
+                generation, reader = session.generation, session.reader
+
+                def start_if_current():
+                    if (not session._closed and session.generation == generation and
+                            session.reader is reader and session.edit_controller is None):
+                        session.begin_edit()
+
+                # Let the read-only open finish before its indexing is cancelled.
+                QTimer.singleShot(0, start_if_current)
+
+            session.file_opened.connect(start_edit_after_open)
         session.open_file(document.path)
 
-    def _create_session(self, document, label, tabs=None):
+    def _document_of(self, session):
+        with self._registry_lock:
+            documents = list(self.registry)
+        return next((doc for doc in documents if self._sessions.get(doc.id) is session), None)
+
+    def _connect_session(self, session, document):
+        self._disconnect_session(session)
+        connections = (
+            (session.open_failed, lambda: self._close_document(document)),
+            (session.modified_changed, lambda modified: self._set_modified(document, modified)),
+            (session.edit_saved, lambda path, error: self._saved(document, path, error)),
+            (session.edit_close_ready, lambda: self._close_session(session)),
+            (session.search_status_changed, self._update_find_dialog_status),
+            (session.view_mode_changed, self._sync_toolbar_mode),
+            (session.file_opened, self._sync_toolbar_mode),
+        )
+        for signal, slot in connections:
+            signal.connect(slot)
+        self._session_connections[session] = connections
+
+    def _disconnect_session(self, session):
+        for signal, slot in self._session_connections.pop(session, ()):
+            signal.disconnect(slot)
+
+    def _attach_session(self, session, document, label, tooltip="", tabs=None):
         tabs = self._target_tabs(tabs)
-        session = Window()
-        session.menuBar().hide()
-        for action in session.findChildren(QAction):
-            action.setShortcut("")
-        self._sessions[document.id] = session
-        session.open_failed.connect(lambda: self._close_document(document))
-        session.modified_changed.connect(lambda modified: self._set_modified(document, modified))
-        session.edit_saved.connect(lambda path, error: self._saved(document, path, error))
-        session.edit_close_ready.connect(lambda: self._close_session(session))
-        session.search_status_changed.connect(self._update_find_dialog_status)
+        self._connect_session(session, document)
         index = tabs.addTab(session, label)
-        if document.path is not None:
-            tabs.setTabToolTip(index, str(document.path))
+        if tooltip:
+            tabs.setTabToolTip(index, tooltip)
         tabs.setCurrentIndex(index)
         self._set_active_tabs(tabs)
         self._update_panes()
+        return index
+
+    def _create_session(self, document, label, tabs=None):
+        session = Window()
+        session.menuBar().hide()
+        session.statusBar().setSizeGripEnabled(False)
+        for action in session.findChildren(QAction):
+            action.setShortcut("")
+        self._sessions[document.id] = session
+        tooltip = str(document.path) if document.path is not None else ""
+        self._attach_session(session, document, label, tooltip, tabs)
         return session
 
     def _set_modified(self, document, modified):
@@ -2993,19 +4336,24 @@ class EditorWindow(QMainWindow):
                             (document.path.name if document.path else tr("새 문서")) + (" *" if modified else ""))
 
     def _saved(self, document, path, error):
-        if error is None:
-            session = self._sessions.get(document.id)
-            if session is not None:
-                session.path = str(document.path)
-                tabs = self.tabs_of(session)
-                if tabs is not None:
-                    tabs.setTabToolTip(tabs.indexOf(session), str(document.path))
-                    self._set_modified(document, False)
+        session = self._sessions.get(document.id)
+        if error is not None:
+            self._cancel_pending_window_close(session)
+        if error is None and session is not None:
+            session.path = str(document.path)
+            self._sync_toolbar_mode()
+            tabs = self.tabs_of(session)
+            if tabs is not None:
+                tabs.setTabToolTip(tabs.indexOf(session), str(document.path))
+                self._set_modified(document, False)
 
     def _close_document(self, document):
         session = self._sessions.pop(document.id, None)
         if session is None:
             return
+        if session is self._dragged_session:
+            self._clear_tab_drag()
+        self._disconnect_session(session)
         tabs = self.tabs_of(session)
         if tabs is not None:
             tabs.removeTab(tabs.indexOf(session))
@@ -3016,36 +4364,82 @@ class EditorWindow(QMainWindow):
         self._retired.append(session)
         self._cleanup_timer.start()
 
+    def _cancel_pending_window_close(self, session):
+        if session is not None and self._close_after_save is session:
+            self._close_after_save = None
+
     def _close_session(self, session):
         tabs = self.tabs_of(session)
-        return tabs is not None and self.close_tab(tabs.indexOf(session), tabs)
+        closed = tabs is not None and self.close_tab(tabs.indexOf(session), tabs)
+        if self._close_after_save is session:
+            self._close_after_save = None
+            if closed:
+                QTimer.singleShot(0, self.close)
+        return closed
+
+    def _total_tab_count(self):
+        return self.tabs.count() + self.split_tabs.count()
+
+    def detach_tab(self, index, tabs=None):
+        """Move a tab into its own independent window when more than one tab is open."""
+        tabs = self.tabs if tabs is None else tabs
+        if index < 0 or self._total_tab_count() <= 1:
+            return None
+        session = tabs.widget(index)
+        if session is None:
+            return None
+        document = self._document_of(session)
+        if document is None:
+            return None
+        if session.csv_view is not None and not session.csv_view.commit_editor():
+            QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 다시 시도하세요."))
+            return None
+        if session.edit_saving or session.edit_replacing:
+            QMessageBox.warning(self, tr("새 창으로 열기"), tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
+            return None
+        if self._dragged_session is not None:
+            self._clear_tab_drag()
+        if session is self._startup_session:
+            self._startup_session = None
+        label, tooltip = tabs.tabText(index), tabs.tabToolTip(index)
+        self._disconnect_session(session)
+        tabs.removeTab(index)
+        self._update_panes()
+        window = EditorWindow(self.workspace)
+        window._attach_session(session, document, label, tooltip, window.tabs)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+        window._focus_session(session)
+        return window
 
     def close_tab(self, index, tabs=None):
         """Close a tab by index in tabs (the primary pane by default)."""
         tabs = self.tabs if tabs is None else tabs
         session = tabs.widget(index) if index >= 0 else None
         if session is not None:
-            with self._registry_lock:
-                documents = list(self.registry)
-            for document in documents:
-                if self._sessions.get(document.id) is session:
-                    if session.csv_view is not None and not session.csv_view.commit_editor():
-                        QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 닫으세요."))
+            document = self._document_of(session)
+            if document is not None:
+                if session.csv_view is not None and not session.csv_view.commit_editor():
+                    QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 닫으세요."))
+                    return False
+                if session.edit_pending and (document.path is not None or session._edit_loaded or
+                                             session.edit_dirty or session.edit_saving):
+                    QMessageBox.warning(self, tr("문서 닫기"), tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
+                    return False
+                if session.edit_dirty:
+                    choice = QMessageBox.question(self, tr("문서 닫기"), tr("변경 내용을 저장하시겠습니까?"),
+                        QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                        QMessageBox.StandardButton.Cancel)
+                    if choice == QMessageBox.StandardButton.Save:
+                        started = self.save_current(False, session, close_after=True)
+                        if started and self._window_close_in_progress:
+                            self._close_after_save = session
                         return False
-                    if session.edit_pending:
-                        QMessageBox.warning(self, tr("문서 닫기"), tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
+                    if choice != QMessageBox.StandardButton.Discard:
                         return False
-                    if session.edit_dirty:
-                        choice = QMessageBox.question(self, tr("문서 닫기"), tr("변경 내용을 저장하시겠습니까?"),
-                            QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
-                            QMessageBox.StandardButton.Cancel)
-                        if choice == QMessageBox.StandardButton.Save:
-                            self.save_current(False, session, close_after=True)
-                            return False
-                        if choice != QMessageBox.StandardButton.Discard:
-                            return False
-                    self._close_document(document)
-                    return True
+                self._close_document(document)
+                return True
         return False
 
     def _cleanup_retired(self):
@@ -3080,23 +4474,30 @@ class EditorWindow(QMainWindow):
         if paths:
             event.acceptProposedAction()
             tabs = self._tabs_at(event.position().toPoint())
-            for path in paths:
-                self.open_file(path, tabs)
+            QTimer.singleShot(0, lambda: self.open_paths(paths, tabs))
         else:
             event.ignore()
 
     def closeEvent(self, event):
-        for tabs in (self.split_tabs, self.tabs):
-            for index in range(tabs.count() - 1, -1, -1):
-                if not self.close_tab(index, tabs):
-                    event.ignore()
-                    return
+        self._clear_tab_drag()
+        self._window_close_in_progress = True
+        try:
+            for tabs in (self.split_tabs, self.tabs):
+                for index in range(tabs.count() - 1, -1, -1):
+                    if not self.close_tab(index, tabs):
+                        event.ignore()
+                        return
+        finally:
+            self._window_close_in_progress = False
         with self.workspace.condition:
             self._closing = True
             self.workspace.condition.notify_all()
         if self._focus_connected:
             self._focus_connected = False
             QApplication.instance().focusChanged.disconnect(self._focus_changed)
+        if self._theme_connected:
+            self._theme_connected = False
+            font_settings().theme_changed.disconnect(self._on_theme_changed)
         self._registration_pool.shutdown(wait=False, cancel_futures=True)
         self._cleanup_timer.start()
         super().closeEvent(event)
@@ -3109,14 +4510,15 @@ def main():
     # The language is fixed for the process: every widget is built with it.
     set_language(font_settings().language())
     install_qt_translations(app)
+    apply_application_theme(current_theme())
     window = EditorWindow()
     window.show()
-    for path in sys.argv[1:]:
-        window.open_file(path)
+    if not window.open_paths(sys.argv[1:]):
+        window.open_startup_document()
     result = app.exec()
     # Keep Qt bridges alive until already-running I/O has returned after the
     # event loop exits. Cancellation is signalled by each window's closeEvent.
-    for editor in tuple(window.workspace.windows):
+    for editor in {window, *window.workspace.windows}:
         editor._registration_pool.shutdown(wait=True, cancel_futures=True)
         for session in editor._retired:
             session.pool.shutdown(wait=True, cancel_futures=True)

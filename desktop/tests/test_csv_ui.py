@@ -237,6 +237,36 @@ def test_auto_detect_table_mode(tmp_path, monkeypatch):
         close(window)
 
 
+def test_table_toolbar_rejects_text_and_accepts_uppercase_tsv(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    normal = tmp_path / "notes.txt"
+    table = tmp_path / "table.TSV"
+    normal.write_bytes(b"line of text\n")
+    table.write_bytes(b"head\tvalue\nfirst\tsecond\n")
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(normal)
+        wait_for(app, lambda: window.current_session() is not None and window.current_session().first_page)
+        text_pane = window.current_session()
+        assert not window._table_action.isEnabled()
+        window._table_action.trigger()
+        assert text_pane.csv_view is None and text_pane.edit_controller is None
+        assert window.current_session() is text_pane
+
+        window.open_file(table)
+        wait_for(app, lambda: window.current_session() is not text_pane and window._table_action.isEnabled())
+        table_pane = window.current_session()
+        window._table_action.trigger()
+        wait_for(app, lambda: table_pane.csv_model is not None and table_pane.csv_model.rowCount() == 1)
+        assert table_pane.csv_model.data(table_pane.csv_model.index(0, 1)) == "second"
+        window.tabs.setCurrentWidget(text_pane)
+        assert not window._table_action.isEnabled()
+    finally:
+        close(window)
+
+
 def test_active_cell_editor_commits_before_switching_to_text(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
@@ -286,6 +316,16 @@ def test_table_copy_and_rapid_scroll_load_more_rows(tmp_path, monkeypatch):
             view.selectionModel().select(model.index(0, column), QItemSelectionModel.SelectionFlag.Select)
         QTest.keyClick(view, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
         assert QApplication.clipboard().text() == "0\tv0"
+        # A stale row (after an edit, before its reload) must not copy old values.
+        warnings = []
+        monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+        QApplication.clipboard().setText("")
+        model.stale.add(0)
+        QTest.keyClick(view, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        assert QApplication.clipboard().text() == "" and warnings
+        wait_for(app, lambda: 0 not in model.stale)
+        QTest.keyClick(view, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
+        assert QApplication.clipboard().text() == "0\tv0"
         for _ in range(50):
             event = QWheelEvent(QPointF(20, 20), QPointF(20, 20), QPoint(), QPoint(0, -120),
                                 Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
@@ -318,7 +358,7 @@ def test_malformed_csv_reports_error_without_modifying_document(tmp_path, monkey
         wait_for(app, lambda: bool(errors))
         assert path.read_bytes() == original
         assert not pane.edit_dirty
-        assert pane.show_text()
+        assert pane.csv_view is None and pane.edit_canvas.isVisible()
     finally:
         close(window)
 

@@ -3,19 +3,22 @@
 from bisect import bisect_left
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from itertools import pairwise
 from threading import Event, RLock
 
 from PySide6.QtCore import QObject, Signal
 
 from .csv_records import CsvPageStore, detect_separator
-from .edit_page import previous_display_row, read_edit_page
+from .edit_page import PAGE_BYTES, previous_display_row, read_edit_page
 from .editing import EditingSession, is_boundary, preferred_newline
 from .encoding import detect_encoding, export_encoded_copy
 from .i18n import N_, error_text, tr
 from .model import ScrollCancelled, read_viewport
 
 _NO_PUBLISH = object()
+# replace_finished count when the user cancelled before anything was replaced.
+REPLACE_CANCELLED = -1
 
 
 class EditController(QObject):
@@ -29,16 +32,17 @@ class EditController(QObject):
     encoding_detected = Signal(object)
     export_finished = Signal(object, object)
     csv_ready = Signal(int, object)
+    csv_config_failed = Signal(int, str)
     csv_page_ready = Signal(object, object)
     csv_page_failed = Signal(object, str)
     csv_edited = Signal(int)
     csv_edit_failed = Signal(str)
     csv_cell_page_ready = Signal(object, object, object)
-    search_finished = Signal(object, object)
-    select_all_finished = Signal(str, int, object, object)
+    search_finished = Signal(object, object, object, bool)
+    select_all_finished = Signal(str, int, object, object, object)
     replace_finished = Signal(int, object, object)
     position_ready = Signal(object, object, object, object)
-    viewport_line_ready = Signal(object, object, object)
+    viewport_line_ready = Signal(object, object, object, object)
     newline_ready = Signal(object, object, object)
     format_promoted = Signal()
     format_changed = Signal(str, bool)
@@ -57,6 +61,7 @@ class EditController(QObject):
         self._display_page = None
         self._display_page_top = None
         self._display_revision = None
+        self._display_size = None
         self._previous_display_rows = OrderedDict()
         self._rows = 30
         self._factory = factory
@@ -107,6 +112,15 @@ class EditController(QObject):
         with self._lock:
             return not self._active and self._position_future is None
 
+    def document(self):
+        """The open document for read-only background work, or None.
+
+        Native document methods lock internally; callers must not edit it.
+        """
+        with self._lock:
+            session = self._session
+            return None if self._closed or session is None else session.document
+
     def close(self):
         with self._lock:
             if self._closed:
@@ -137,14 +151,14 @@ class EditController(QObject):
         self._pool.shutdown(wait=True, cancel_futures=False)
         self._position_pool.shutdown(wait=True, cancel_futures=True)
 
-    def locate(self, revision, caret, top):
+    def locate(self, revision, caret, top, top_position=None):
         with self._lock:
             if self._closed or self._session is None:
                 return
             self._position_cancel.set()
             cancellation = Event()
             self._position_cancel = cancellation
-            request = (self._session.document, revision, caret, top, cancellation)
+            request = (self._session.document, revision, caret, top, top_position, cancellation)
             if self._position_future is not None:
                 self._position_pending = request
             else:
@@ -162,19 +176,28 @@ class EditController(QObject):
             if request is not None and not self._closed:
                 self._start_position(request)
 
-    def _position_work(self, document, revision, caret, top, cancellation):
+    def _position_work(self, document, revision, caret, top, top_position, cancellation):
+        origin = None if top_position is None else (top, *top_position)
         try:
-            line, column = self._position_index.locate(document, revision, caret, cancellation.is_set)
+            line, column = self._position_index.locate(document, revision, caret, cancellation.is_set, origin=origin)
         except InterruptedError:
             return
         except Exception:  # noqa: BLE001 - unavailable positions must not interrupt editing
             if not cancellation.is_set():
                 self.position_ready.emit(revision, caret, None, None)
-                self.viewport_line_ready.emit(revision, top, None)
             return
         if cancellation.is_set():
             return
         self.position_ready.emit(revision, caret, line, column)
+        if top_position is None:
+            try:
+                top_line, top_column = self._position_index.locate(document, revision, top, cancellation.is_set)
+            except InterruptedError:
+                return
+            except Exception:  # noqa: BLE001 - unavailable line numbers must not interrupt editing
+                top_line = top_column = None
+            if not cancellation.is_set():
+                self.viewport_line_ready.emit(revision, top, top_line, top_column)
         complete = True
         try:
             from .position import sample_newlines
@@ -193,14 +216,6 @@ class EditController(QObject):
         except Exception:  # noqa: BLE001 - unavailable newline information is nonfatal
             if not cancellation.is_set():
                 self.newline_ready.emit(revision, None, False)
-        try:
-            top_line, _ = self._position_index.locate(document, revision, top, cancellation.is_set)
-        except InterruptedError:
-            return
-        except Exception:  # noqa: BLE001 - unavailable line numbers must not interrupt editing
-            top_line = None
-        if not cancellation.is_set():
-            self.viewport_line_ready.emit(revision, top, top_line)
         if cancellation.is_set() or complete:
             return
         try:
@@ -279,11 +294,29 @@ class EditController(QObject):
         if not is_boundary(document, self._top):
             self._top = caret
         page = read_edit_page(document, self._top, self._rows, skip_bom=self._position_index.skip_bom)
+        if (self._top and page.at_end and document.size <= PAGE_BYTES and
+                self._display_revision != document.revision):
+            first = read_edit_page(document, 0, self._rows, skip_bom=self._position_index.skip_bom)
+            if first.at_end and len(first.lines) + int(first.trailing_empty_unshown) <= self._rows:
+                self._top, page = 0, first
         visible = any(line.offsets[0] <= caret <= line.offsets[-1] for line in page.lines)
         if ensure_caret and not visible:
             self._top = self._context_start(document, caret)
             page = read_edit_page(document, self._top, self._rows, skip_bom=self._position_index.skip_bom)
+        last_edit = self._session.last_replacement
+        previous_revision = self._display_revision
+        if (previous_revision is not None and page.revision != previous_revision and
+                last_edit is not None and last_edit[:2] == (previous_revision, page.revision)):
+            if self._display_size is not None:
+                page = replace(page, edit=(previous_revision, last_edit[2], document.size - self._display_size))
+            start = page.lines[0].offsets[0]
+            # An LF inserted at a standalone CR boundary can turn it into CRLF.
+            edit_start = last_edit[2]
+            if edit_start > start or (edit_start == start and start > 0 and
+                                       document.read(start - 1, 1) != b"\r"):
+                page = replace(page, stable_start_revision=previous_revision)
         self._remember_display_page(page)
+        self._display_size = document.size
         self.updated.emit(page, self._session.selection, document.modified, document.size)
 
     def _remember_display_page(self, page):
@@ -454,65 +487,67 @@ class EditController(QObject):
         with self._lock:
             self._selected_all_matches = None
 
-    def search(self, text):
+    def search(self, text, *, from_start=False, case_sensitive=True):
         self._position_cancel.set()
         with self._lock:
             self._search_cancel.set()
             self._search_cancel = Event()
             cancellation = self._search_cancel
-        return self._submit(self._search, text, cancellation)
+        return self._submit(self._search, text, cancellation, from_start, case_sensitive)
 
-    def _search(self, text, cancellation):
+    def _search(self, text, cancellation, from_start, case_sensitive):
         from .search import find_utf8
 
         try:
             self._selected_all_matches = None
-            document = self._session.document
-            found = find_utf8(document, text, self._session.selection.bounds[1], cancellation.is_set)
+            session = self._session
+            start = session.start_offset if from_start else max(session.start_offset, session.selection.bounds[1])
+            found = find_utf8(session.document, text, start, cancellation.is_set, case_sensitive=case_sensitive)
             if cancellation.is_set():
                 return _NO_PUBLISH
             if found is not None:
                 self._session.select(*found)
-            self.search_finished.emit(found, None)
+            self.search_finished.emit(found, None, cancellation, start > session.start_offset)
             if found is None:
                 return _NO_PUBLISH
         except InterruptedError:
             return _NO_PUBLISH
         except Exception as exc:  # noqa: BLE001 - report search failures to the UI
-            self.search_finished.emit(None, error_text(exc))
+            self.search_finished.emit(None, error_text(exc), cancellation, False)
             return _NO_PUBLISH
 
-    def select_all_matches(self, text):
+    def select_all_matches(self, text, *, case_sensitive=True):
         self._position_cancel.set()
         with self._lock:
             self._search_cancel.set()
             self._search_cancel = Event()
             cancellation = self._search_cancel
-        return self._submit(self._select_all_matches, text, cancellation)
+        return self._submit(self._select_all_matches, text, cancellation, case_sensitive)
 
-    def _select_all_matches(self, text, cancellation):
+    def _select_all_matches(self, text, cancellation, case_sensitive):
         from .search import count_utf8
 
         try:
             document = self._session.document
-            count, first = count_utf8(document, text, self._session.start_offset, cancellation.is_set)
+            count, first = count_utf8(document, text, self._session.start_offset, cancellation.is_set,
+                                      case_sensitive=case_sensitive)
             if cancellation.is_set():
                 return _NO_PUBLISH
             if first is not None:
                 self._session.select(*first)
-                self._selected_all_matches = (document.revision, text, count)
+                self._selected_all_matches = (document.revision, text, count, case_sensitive)
                 self._publish(True)
             else:
                 self._selected_all_matches = None
-            self.select_all_finished.emit(text, count, first, None)
+            self.select_all_finished.emit(text, count, first, None, cancellation)
             return _NO_PUBLISH
         except InterruptedError:
             return _NO_PUBLISH
         except Exception as exc:  # noqa: BLE001 - report search failures to the UI
-            self.select_all_finished.emit(text, 0, None, error_text(exc))
+            self.select_all_finished.emit(text, 0, None, error_text(exc), cancellation)
             return _NO_PUBLISH
 
-    def replace_one(self, find_text, replace_text):
+    def replace_one(self, find_text, replace_text, *, case_sensitive=True):
         self._position_cancel.set()
         with self._lock:
             self._search_cancel.set()
@@ -520,9 +555,9 @@ class EditController(QObject):
             cancellation = self._search_cancel
             self._scroll_generation += 1
             self._wheel_lines = 0
-        return self._submit(self._replace_one, find_text, replace_text, cancellation)
+        return self._submit(self._replace_one, find_text, replace_text, cancellation, case_sensitive)
 
-    def _replace_one(self, find_text, replace_text, cancellation):
+    def _replace_one(self, find_text, replace_text, cancellation, case_sensitive=True):
         from .search import MAX_PATTERN, find_utf8
 
         try:
@@ -540,8 +575,9 @@ class EditController(QObject):
             if end - start == len(needle) and document.read(start, len(needle)) == needle:
                 target = (start, end)
             else:
-                target = find_utf8(document, find_text, start, cancellation.is_set)
+                target = find_utf8(document, find_text, start, cancellation.is_set, case_sensitive=case_sensitive)
                 if cancellation.is_set():
+                    self.replace_finished.emit(REPLACE_CANCELLED, None, None)
                     return _NO_PUBLISH
             if target is None:
                 self.replace_finished.emit(0, None, None)
@@ -550,27 +586,34 @@ class EditController(QObject):
             warning = session.replace(replace_text)
             if warning:
                 self.cleanup_warning.emit(warning)
-            next_found = find_utf8(document, find_text, session.selection.bounds[1], cancellation.is_set)
+            # The replacement is already applied: a cancelled look-ahead must
+            # still publish the new page and report the replacement.
+            try:
+                next_found = find_utf8(document, find_text, session.selection.bounds[1], cancellation.is_set,
+                                       case_sensitive=case_sensitive)
+            except InterruptedError:
+                next_found = None
             if not cancellation.is_set() and next_found is not None:
                 session.select(*next_found)
             self._publish(True)
             self.replace_finished.emit(1, next_found, None)
             return _NO_PUBLISH
         except InterruptedError:
+            self.replace_finished.emit(REPLACE_CANCELLED, None, None)
             return _NO_PUBLISH
         except Exception as exc:  # noqa: BLE001 - report replace failures to the UI
             self.replace_finished.emit(0, None, error_text(exc))
             return _NO_PUBLISH
 
-    def replace_all(self, find_text, replace_text, conversion_control=None, edit_control=None):
+    def replace_all(self, find_text, replace_text, conversion_control=None, edit_control=None, *, case_sensitive=True):
         self._position_cancel.set()
         with self._lock:
             self._search_cancel.set()
             self._scroll_generation += 1
             self._wheel_lines = 0
-        return self._submit(self._replace_all, find_text, replace_text, conversion_control, edit_control)
+        return self._submit(self._replace_all, find_text, replace_text, conversion_control, edit_control, case_sensitive)
 
-    def _replace_all(self, find_text, replace_text, conversion_control, edit_control):
+    def _replace_all(self, find_text, replace_text, conversion_control, edit_control, case_sensitive):
         import os
         import tempfile
 
@@ -598,7 +641,7 @@ class EditController(QObject):
                     start=self._session.start_offset,
                     cancelled=conversion_control.is_cancelled,
                     progress=conversion_control.update,
-                    expected_revision=revision,
+                    expected_revision=revision, case_sensitive=case_sensitive,
                 )
             if conversion_control.is_cancelled():
                 raise InterruptedError("conversion cancelled")
@@ -609,7 +652,7 @@ class EditController(QObject):
             self._top = min(self._top, self._session.document.size)
             self._publish(True)
         except InterruptedError:
-            self.replace_finished.emit(0, None, None)
+            self.replace_finished.emit(REPLACE_CANCELLED, None, None)
             return _NO_PUBLISH
         except Exception as exc:  # noqa: BLE001 - report replace failures to the UI
             self.replace_finished.emit(0, None, error_text(exc))
@@ -707,11 +750,15 @@ class EditController(QObject):
     def _csv_configure(self, separator, generation, cancellation):
         if cancellation.is_set():
             return _NO_PUBLISH
-        if separator == b"auto":
-            separator = detect_separator(self._session.document)
-        if cancellation.is_set():
+        try:
+            if separator == b"auto":
+                separator = detect_separator(self._session.document)
+            if cancellation.is_set():
+                return _NO_PUBLISH
+            self._csv_store = CsvPageStore(self._session, separator)
+        except Exception as exc:  # noqa: BLE001 - keep the text view available
+            self.csv_config_failed.emit(generation, error_text(exc))
             return _NO_PUBLISH
-        self._csv_store = CsvPageStore(self._session, separator)
         self._csv_generation = generation
         self.csv_ready.emit(generation, separator)
         return _NO_PUBLISH
@@ -738,7 +785,13 @@ class EditController(QObject):
         self.csv_edited.emit(self._session.document.revision)
 
     def _set_rows(self, rows):
-        self._rows = max(1, min(200, rows))
+        rows = max(1, min(200, rows))
+        document = self._session.document if self._session is not None else None
+        if document is not None and rows > self._rows and self._top and document.size <= PAGE_BYTES:
+            first = read_edit_page(document, 0, rows, skip_bom=self._position_index.skip_bom)
+            if first.at_end and len(first.lines) + int(first.trailing_empty_unshown) <= rows:
+                self._top = 0
+        self._rows = rows
         return False
 
     def _select(self, anchor, caret, revision):
@@ -836,7 +889,23 @@ class EditController(QObject):
                 self._selected_all_matches[0] == session.document.revision):
             from .editing import MAX_CLIPBOARD_BYTES
 
-            _, pattern, count = self._selected_all_matches
+            revision, pattern, count, case_sensitive = self._selected_all_matches
+            if not case_sensitive:
+                from io import BytesIO
+
+                from .search import iter_insensitive_matches
+
+                document = session.document
+                output = BytesIO()
+                for start, end in iter_insensitive_matches(document, pattern, session.start_offset, lambda: False,
+                                                           expected_revision=revision):
+                    separator = b"\n" if output.tell() else b""
+                    if output.tell() + len(separator) + end - start > MAX_CLIPBOARD_BYTES:
+                        raise ValueError(tr("클립보드 복사는 64 MiB까지 지원합니다."))
+                    output.write(separator)
+                    output.write(document.read(start, end - start))
+                self.copied.emit(output.getvalue().decode("utf-8"))
+                return _NO_PUBLISH
             total_bytes = len(pattern.encode("utf-8")) * count + max(0, count - 1)
             if total_bytes > MAX_CLIPBOARD_BYTES:
                 raise ValueError(tr("클립보드 복사는 64 MiB까지 지원합니다."))

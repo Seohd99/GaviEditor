@@ -37,7 +37,7 @@ def wheel(widget, angle, modifiers=Qt.KeyboardModifier.NoModifier):
 
 
 def visible_count(viewer):
-    return viewer.viewport().height() // viewer.fontMetrics().height() + 1
+    return viewer.viewport().height() // viewer.line_height() + 1
 
 
 def close(window):
@@ -78,6 +78,33 @@ def open_window(app, *paths):
         window.tabs.widget(i).viewer.lines and window.tabs.widget(i).reader is not None
         for i in range(len(paths))))
     return window
+
+
+def test_zoom_survives_tab_selection_and_split(qt_app, numbered_file, tmp_path):
+    other = tmp_path / "other.txt"
+    other.write_text("another document", encoding="utf-8")
+    window = open_window(qt_app, numbered_file, other)
+    try:
+        first, second = (window.tabs.widget(index) for index in range(2))
+        readers = (first.reader, second.reader)
+        window.tabs.setCurrentWidget(first)
+        wheel(first.viewer.viewport(), 120, Qt.KeyboardModifier.ControlModifier)
+        zoomed = fs.current_font()
+        assert first.viewer.font() == zoomed
+
+        window.tabs.setCurrentWidget(second)
+        qt_app.processEvents()
+        assert second.viewer.font() == zoomed
+        window.set_split(True)
+        qt_app.processEvents()
+        assert window.split_tabs.currentWidget() is second
+        assert (first.viewer.font(), second.viewer.font()) == (zoomed, zoomed)
+        window.set_split(False)
+        qt_app.processEvents()
+        assert (first.viewer.font(), second.viewer.font()) == (zoomed, zoomed)
+        assert (first.reader, second.reader) == readers
+    finally:
+        close(window)
 
 
 def test_ctrl_wheel_zooms_read_view_without_scrolling_or_reopening(qt_app, numbered_file, monkeypatch):
@@ -347,6 +374,9 @@ from gavi_desktop.font_settings import font_settings
 mode = sys.argv[1]
 original = app.EditorWindow
 class TestWindow(original):
+    def _choose_open_mode(self):
+        return "read"
+
     def show(self):
         super().show()
         QTimer.singleShot(50, self.run)
@@ -407,7 +437,7 @@ def test_edit_view_zoom_keeps_top_caret_and_document_bytes(qt_app, numbered_file
         for _ in range(8):
             assert wheel(canvas.viewport(), 120, Qt.KeyboardModifier.ControlModifier).isAccepted()
         assert canvas.font().pointSize() == size + 8
-        expected = canvas.viewport().height() // canvas.fontMetrics().height()
+        expected = canvas.viewport().height() // canvas.line_height()
         wait_for(qt_app, lambda: pane.edit_pending == 0 and len(canvas.page.lines) == expected)
         assert len(canvas.page.lines) < rows
         assert canvas.page.lines[0].offsets[0] == top

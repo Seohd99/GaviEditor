@@ -16,6 +16,8 @@ ERRORS_KO = {
     "document path or revision changed": "문서 경로 또는 내용이 변경되었습니다.",
     "document read truncated": "문서를 끝까지 읽지 못했습니다.",
     "document revision changed": "문서 내용이 변경되었습니다.",
+    "file changed during highlighting": "구문 강조 중 파일이 외부에서 변경되었습니다.",
+    "document exceeds the highlighting limit": "문서가 구문 강조 크기 상한을 넘었습니다.",
     "file changed during indexing": "인덱싱 중 파일이 외부에서 변경되었습니다.",
     "file changed during lookup": "조회 중 파일이 외부에서 변경되었습니다.",
     "missing file name": "파일 이름이 없습니다.",

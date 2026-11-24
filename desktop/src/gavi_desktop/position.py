@@ -62,7 +62,7 @@ class PositionIndex:
         self.stride = stride
         self.skip_bom = skip_bom
 
-    def locate(self, document, revision, target, cancelled=lambda: False):
+    def locate(self, document, revision, target, cancelled=lambda: False, *, origin=None):
         if self.revision != revision:
             self.revision = revision
             self.points = [(0, 1, 1)]
@@ -79,6 +79,9 @@ class PositionIndex:
             raise ValueError("invalid cursor position")
         index = bisect_right(self.points, (target, 2**64, 2**64)) - 1
         offset, line, column = self.points[index]
+        # The viewport can provide a verified position in an unchanged prefix.
+        if origin is not None and offset < origin[0] <= target:
+            offset, line, column = origin
         while offset < target:
             check()
             end = min(target, offset + CHUNK)
