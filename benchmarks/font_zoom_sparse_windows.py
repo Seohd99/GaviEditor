@@ -76,7 +76,7 @@ def main():
         settings = font_settings()
         positions = {}
         def visible_count():
-            return pane.viewer.viewport().height() // pane.viewer.fontMetrics().height() + 1
+            return pane.viewer.viewport().height() // pane.viewer.line_height() + 1
 
         def settled():
             # Expected lines follow the current viewport, which can change
