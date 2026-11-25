@@ -280,6 +280,12 @@ class EditCanvas(QAbstractScrollArea):
             # An uncommitted preedit widens its row, and the caret at the end
             # of the widest row still needs room to show the next character.
             content = max(content, span[2] + margin)
+        composition = self._composition_geometry()
+        if composition is not None:
+            # Preedit text inserted before trailing text widens the whole row,
+            # not only up to the end of the preedit itself.
+            composed_width = math.ceil(composition.layout.lineAt(0).naturalTextWidth())
+            content = max(content, composed_width + CARET_WIDTH + margin)
         bar.setPageStep(available)
         bar.setRange(0, max(0, content - available))
 

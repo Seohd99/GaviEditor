@@ -818,9 +818,9 @@ def test_read_only_viewer_double_click_copies_word_without_changing_file(tmp_pat
     # The selection is painted behind the word, above its glyphs' top edge.
     image = viewport.grab().toImage()
     left, right = point(1, 3, 0.0).x(), point(1, 4, 1.0).x()
-    selected = image.pixelColor((left + right) // 2, viewer.line_height() + 1)
+    selected = image.pixelColor((left + right) // 2, viewer.line_height())
     assert selected == viewer._theme.sel_bg_color
-    assert image.pixelColor(point(1, 6, 0.5).x(), viewer.line_height() + 1) != selected
+    assert image.pixelColor(point(1, 6, 0.5).x(), viewer.line_height()) != selected
 
     # Word and paragraph keys work in the read-only view too: they move and
     # extend the selection like the editor's; edit keys still change nothing.

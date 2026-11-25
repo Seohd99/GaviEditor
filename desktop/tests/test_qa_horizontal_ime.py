@@ -499,6 +499,34 @@ def test_double_click_hit_tests_the_composed_row(app, editor, target, inside, fi
     assert data[first:last].decode() == target
 
 
+def test_preedit_before_trailing_text_widens_horizontal_range(app, editor):
+    open_edit, warnings = editor
+    prefix = LONG + " "
+    suffix = " 끝부분단어\n"
+    pane = open_edit((prefix + suffix).encode())
+    canvas = pane.edit_canvas
+    goto(app, pane, len(prefix.encode()))
+    preedit = "조합 중인 긴 한글 문구"
+    QApplication.sendEvent(canvas, ime(preedit))
+    bar = canvas.horizontalScrollBar()
+    bar.setValue(bar.maximum())
+    combined_line = prefix + preedit + " 끝부분단어"
+    end_x = row_x(canvas, len(combined_line))
+    assert canvas.viewport().rect().contains(QPoint(end_x, canvas.line_height() // 2))
+    assert end_x + CARET_WIDTH <= canvas.viewport().width()
+    units = len(prefix) + len(preedit) + 2
+    left, right = row_x(canvas, units), row_x(canvas, units + 1)
+    point = QPoint((left + right) // 2, canvas.line_height() // 2)
+    assert canvas.viewport().rect().contains(point)
+    QTest.mouseDClick(canvas.viewport(), Qt.MouseButton.LeftButton, pos=point)
+    wait_for(app, lambda: pane.edit_pending == 0)
+    assert warnings == []
+    data = document_bytes(pane)
+    assert data.decode() == prefix + preedit + suffix
+    first, last = sorted((canvas.anchor, canvas.caret))
+    assert data[first:last].decode() == "끝부분단어"
+
+
 def test_edit_scrollbar_preserves_offsets_above_two_gibibytes(editor, monkeypatch):
     open_edit, _ = editor
     pane = open_edit(b"small file")
