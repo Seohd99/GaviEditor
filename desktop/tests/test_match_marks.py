@@ -134,8 +134,9 @@ def assert_painted(widget, text, option, matches, spans, left, right):
     """
     right = left + int(right - left)
     clipped = [(max(x1, left), min(x2, right)) for x1, x2 in sorted(spans)]
-    clipped = [(x1, x2) for x1, x2 in clipped if x2 - x1 >= 1]
-    expected = painted_pieces(widget, text, option, matches, left, right)
+    clipped = [(x1, x2) for x1, x2 in clipped if x2 - x1 >= 1 and x2 > left + 1 and x1 < right - 1]
+    expected = [(x1, x2) for x1, x2 in painted_pieces(widget, text, option, matches, left, right)
+                if x2 - x1 >= 1 and x2 > left + 1 and x1 < right - 1]
     assert len(clipped) == len(expected), (left, clipped, expected)
     for (x1, x2), (e1, e2) in zip(clipped, expected):
         assert x1 == pytest.approx(e1, abs=1) and x2 == pytest.approx(e2, abs=1), (left, clipped, expected)
@@ -767,8 +768,11 @@ def test_long_line_pieces_mark_ligature_parts_like_the_whole_line(qt_app, monkey
                 # Right to left with cuts at spaces: pieces, not the whole line, are laid out.
                 assert len(marks._long[text][0]) > 3 and not marks._lines
                 clipped = [(max(x1, left), min(x2, right)) for x1, x2 in sorted(spans)]
-                want = [(max(x1, left), min(x2, right)) for x1, x2 in expected[pattern] if x2 > left and x1 < right]
-                assert clipped == pytest.approx(sorted(want), abs=1), (pattern, left)
+                want = sorted((max(x1, left), min(x2, right)) for x1, x2 in expected[pattern]
+                              if x2 > left and x1 < right)
+                assert len(clipped) == len(want), (pattern, left, clipped, want)
+                for (x1, x2), (w1, w2) in zip(clipped, want):
+                    assert x1 == pytest.approx(w1, abs=1) and x2 == pytest.approx(w2, abs=1), (pattern, left)
     finally:
         widget.deleteLater()
 

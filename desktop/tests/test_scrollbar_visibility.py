@@ -61,10 +61,10 @@ def test_resizing_at_end_rechecks_fit_in_both_modes(tmp_path, monkeypatch):
     pytest.importorskip("gavi_core")
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
     path = tmp_path / "rows.txt"
-    path.write_bytes(b"row\n" * 50)
+    path.write_bytes(b"row\n" * 20)
     app = QApplication.instance() or QApplication([])
     window = EditorWindow()
-    window.resize(500, 220)
+    window.resize(500, 200)
     window.show()
     try:
         window.open_file(path)
@@ -73,19 +73,19 @@ def test_resizing_at_end_rechecks_fit_in_both_modes(tmp_path, monkeypatch):
         wait_for(app, lambda: pane.viewer.verticalScrollBar().isVisible())
         pane.viewer.verticalScrollBar().setValue(1_000_000)
         wait_for(app, lambda: pane.viewer.at_end and pane.viewer.offset > 0)
-        window.resize(500, 1200)
+        window.resize(500, 700)
         wait_for(app, lambda: not pane.viewer.verticalScrollBar().isVisible() and pane.viewer.offset == 0)
 
         pane.viewer.setFocus()
         QTest.keyClick(pane.viewer, Qt.Key.Key_E, Qt.KeyboardModifier.ControlModifier)
         wait_for(app, lambda: pane._edit_loaded and pane.edit_pending == 0)
         assert not pane.edit_canvas.verticalScrollBar().isVisible()
-        window.resize(500, 220)
+        window.resize(500, 200)
         wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.verticalScrollBar().isVisible())
         pane.edit_canvas.verticalScrollBar().setValue(1_000_000)
         wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_canvas.page.at_end and
                  pane.edit_canvas.page.start_offset > 0)
-        window.resize(500, 1200)
+        window.resize(500, 700)
         wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_canvas.verticalScrollBar().isVisible() and
                  pane.edit_canvas.page.start_offset == 0)
     finally:

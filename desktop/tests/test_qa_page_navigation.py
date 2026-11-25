@@ -255,7 +255,8 @@ def test_read_view_page_keys_scroll_visible_rows(window, tmp_path):
     for _ in range(3):
         QTest.keyClick(viewer, Qt.Key.Key_PageDown)
     wait_for(app, lambda: viewer.offset == starts[3 * (rows - 1)] and pane.wheel_request is None)
-    for _ in range(40):
+    pages = 400 // max(1, rows - 1) + 5
+    for _ in range(pages):
         QTest.keyClick(viewer, Qt.Key.Key_PageDown)
     wait_for(app, lambda: viewer.at_end and pane.wheel_request is None and not pane.pending_lines)
     assert viewer.lines[-1] == "0399 read"
@@ -263,7 +264,7 @@ def test_read_view_page_keys_scroll_visible_rows(window, tmp_path):
     QTest.keyClick(viewer, Qt.Key.Key_PageDown)
     wait_for(app, lambda: pane.wheel_request is None and not pane.pending_lines)
     assert viewer.offset == end
-    for _ in range(40):
+    for _ in range(pages):
         QTest.keyClick(viewer, Qt.Key.Key_PageUp)
     wait_for(app, lambda: viewer.offset == 0 and pane.wheel_request is None and not pane.pending_lines)
     assert viewer.hasFocus() and pane.edit_controller is None

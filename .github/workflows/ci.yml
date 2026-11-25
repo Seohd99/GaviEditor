@@ -20,7 +20,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: Install Python tools
-        run: python -m pip install maturin pytest ruff PySide6
+        run: python -m pip install maturin pytest ruff PySide6 PyInstaller
       - name: Rust formatting
         run: cargo fmt --manifest-path core/Cargo.toml --check
       - name: Rust tests

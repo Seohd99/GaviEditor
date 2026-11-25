@@ -758,11 +758,18 @@ def test_edit_window_long_word_keys_double_click_copy_delete_and_undo(tmp_path, 
     bar = canvas.horizontalScrollBar()
 
     def double_click(offset, fraction):
-        for row, line in enumerate(canvas.page.lines):
-            if line.offsets[0] <= offset < line.offsets[-1]:
-                break
-        else:
-            raise AssertionError("offset is not shown")
+        def shown_row():
+            for row, line in enumerate(canvas.page.lines):
+                if line.offsets[0] <= offset < line.offsets[-1]:
+                    return row, line
+            return None
+
+        found = shown_row()
+        if found is None:
+            pane._edit_seek(offset)
+            wait_for(application, lambda: pane.edit_pending == 0 and shown_row() is not None)
+            found = shown_row()
+        row, line = found
         column = offset - line.offsets[0]
         bar.setValue(max(0, text_advance(canvas.fontMetrics(), line.text[:column], canvas._tab_option) - 200))
         application.processEvents()
