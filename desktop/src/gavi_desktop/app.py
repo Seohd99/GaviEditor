@@ -1650,7 +1650,11 @@ class Window(QMainWindow):
             self.statusBar().showMessage(tr("읽기 전용 | 인코딩을 확인하세요."))
             self._boundary_label.setVisible(self.viewer.boundary_uncertain)
             self._resume_view_newline()
-            self._schedule_read_line()
+            if self.reader is not None and not self.viewer.lines:
+                # Starting edit mode invalidated any pending first read page.
+                self.seek(self.viewer.offset)
+            else:
+                self._schedule_read_line()
             return
         if (not self.edit_pending and self.edit_close_after_save and
                 self.edit_save_succeeded and not self.edit_dirty):

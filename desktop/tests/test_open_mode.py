@@ -1,10 +1,12 @@
 import os
 import time
+from threading import Event
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+from gavi_desktop import app as app_module
 from gavi_desktop import font_settings as fs
 from gavi_desktop.app import EditorWindow
 from PySide6.QtCore import QMimeData, QPointF, Qt, QTimer, QUrl
@@ -134,6 +136,44 @@ def test_open_multiple_files_in_chosen_mode_and_save_only_on_request(tmp_path, m
             wait_for(application, lambda: panes[1].edit_pending == 0 and not panes[1].edit_dirty)
             assert files[1].read_bytes() == b"\xff\xfe" + "앞한글".encode("utf-16-le")
     finally:
+        close(window)
+
+
+def test_failed_initial_edit_restores_read_page(tmp_path, monkeypatch):
+    core = pytest.importorskip("gavi_core")
+    if not hasattr(core, "EditableDocument"):
+        pytest.skip("editable native extension not built")
+    application = app()
+    path = tmp_path / "ambiguous.txt"
+    original = "é\n".encode()
+    path.write_bytes(original)
+    first_read_started, release_first_read = Event(), Event()
+    read_viewport = app_module._read_viewport
+    warnings = []
+
+    def delay_first_read(*args):
+        if not first_read_started.is_set():
+            first_read_started.set()
+            assert release_first_read.wait(10)
+        return read_viewport(*args)
+
+    monkeypatch.setattr(app_module, "_read_viewport", delay_first_read)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *_args: warnings.append(_args[-1]))
+    window = EditorWindow()
+    window.show()
+    try:
+        window.open_file(path, mode="edit")
+        wait_for(application, lambda: first_read_started.is_set() and bool(warnings))
+        session = window.tabs.currentWidget()
+        wait_for(application, lambda: session.edit_controller is None)
+        assert "UTF-8과 한국어 인코딩이 모두 가능한" in warnings[0]
+        release_first_read.set()
+        wait_for(application, lambda: not session._seek_running)
+        assert window.tabs.count() == 1
+        assert session.viewer.lines == ("é",)
+        assert path.read_bytes() == original
+    finally:
+        release_first_read.set()
         close(window)
 
 
