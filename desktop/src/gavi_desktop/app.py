@@ -1061,6 +1061,8 @@ class Window(QMainWindow):
     edit_close_ready = Signal()
     search_status_changed = Signal(str)
     view_mode_changed = Signal()
+    backup_restore_failed = Signal(object)  # the backup.read_manifest() spec that could not be restored
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("gaviEditor")
@@ -1185,6 +1187,15 @@ class Window(QMainWindow):
         self.edit_save_succeeded = False
         self._edit_loaded = False
         self._edit_open_failed = False
+        # Crash backups: the directory for new edit files, the last backed-up
+        # revision and manifest, whether quitting kept the backup, and the
+        # manifest spec being restored (until its first page arrives).
+        self.scratch_dir = None
+        self._backup_revision = None
+        self._backup_manifest = None
+        self._backup_kept = False
+        self._backup_running = False
+        self._restoring_backup = None
         self._retired_edit_controllers = []
         self._edit_encoding_label = "UTF-8"
         self._edit_source_encoding = "utf-8"
@@ -1317,7 +1328,21 @@ class Window(QMainWindow):
         action.triggered.connect(callback)
         menu.addAction(action)
 
-    def begin_edit(self):
+    def begin_edit_from_backup(self, spec):
+        """Enter edit mode with the document rebuilt from a crash backup manifest."""
+        self.path = spec.path
+        self._restoring_backup = spec
+        if not self.begin_edit(restore=spec):
+            self._restoring_backup = None
+            return False
+        return True
+
+    def _backup_finished(self, revision, manifest, error):
+        self._backup_running = False
+        if error is None:
+            self._backup_revision, self._backup_manifest = revision, manifest
+
+    def begin_edit(self, restore=None):
         if self.edit_saving:
             return False
         if self.edit_controller is not None:
@@ -1367,18 +1392,31 @@ class Window(QMainWindow):
         canvas.setEnabled(False)
         self.viewer.viewport().installEventFilter(self)
         self._manual_edit_utf8 = bool(self.reader and getattr(self.reader, "manual_utf8", False))
-        self._edit_source_encoding = self.reader.view_encoding if self.reader is not None else "utf-8"
+        if restore is not None:
+            self._edit_source_encoding = restore.encoding
+        else:
+            self._edit_source_encoding = self.reader.view_encoding if self.reader is not None else "utf-8"
         self._edit_converted = self.path is not None and self._edit_source_encoding != "utf-8"
         open_control = None
-        if self._edit_converted:
+        if self._edit_converted and restore is None:
             from .encoding import ExportProgress
 
             open_control = ExportProgress()
-        controller = EditController(EditableDocument, self.path, self, manual_utf8=self._manual_edit_utf8,
+        factory = EditableDocument
+        if self.scratch_dir is not None:
+            from functools import partial
+
+            # Edit files live in this process's backup directory.
+            factory = partial(EditableDocument, scratch_dir=str(self.scratch_dir))
+        controller = EditController(factory, self.path, self, manual_utf8=self._manual_edit_utf8,
                                     view_encoding=self._edit_source_encoding,
                                     manual_encoding=bool(self.reader and self.reader.manual_encoding),
                                     open_control=open_control,
-                                    expected_source=self.reader.source_fingerprint if self.reader else None)
+                                    expected_source=self.reader.source_fingerprint if self.reader else None,
+                                    scratch_dir=self.scratch_dir, restore=restore)
+        self._backup_revision = self._backup_manifest = None
+        self._backup_kept = self._backup_running = False
+        controller.backup_finished.connect(self._backup_finished)
         self.edit_controller = controller
         self.edit_canvas = canvas
         canvas.command.connect(self._edit_command)
@@ -1511,6 +1549,7 @@ class Window(QMainWindow):
             return
         self.first_page = True
         self._edit_loaded = True
+        self._restoring_backup = None
         self.size = size
         self.edit_canvas.show_edit_page(page, selection, size)
         if self._edit_load_callbacks:
@@ -1657,6 +1696,10 @@ class Window(QMainWindow):
             self.viewer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             self.viewer.viewport().update()
             self._edit_open_failed = False
+            if self._restoring_backup is not None:
+                spec, self._restoring_backup = self._restoring_backup, None
+                self.backup_restore_failed.emit(spec)
+                return
             self.statusBar().showMessage(tr("읽기 전용 | 인코딩을 확인하세요."))
             self._boundary_label.setVisible(self.viewer.boundary_uncertain)
             self._resume_view_newline()
@@ -3453,6 +3496,7 @@ class Workspace:
         # windows do not share tabs or documents with it.
         self.standalone = standalone
         self.session = None  # WorkspaceSession of the primary instance
+        self.backups = None  # BackupKeeper of this process
         self._window_sequence = 0
 
     def next_window_sequence(self):
@@ -4628,14 +4672,46 @@ class EditorWindow(QMainWindow):
     def quit_application(self):
         """Close every window of this process; the session records them all first."""
         windows = self.workspace.ordered_windows()
-        session = self.workspace.session
+        session, backups = self.workspace.session, self.workspace.backups
+        keep = backups is not None and session is not None and session.enabled()
+        if keep:
+            backups.keep_for_quit(windows)
         began = session is not None and session.begin_quit(windows)
         for window in windows:
             if not window.close():
                 if began:
                     session.cancel_quit()
+                if keep:
+                    backups.cancel_keep()
                 return False
         return True
+
+    def backup_meta(self, session):
+        """Document path and tab title recorded with a crash backup."""
+        document = self._document_of(session)
+        tabs = self.tabs_of(session)
+        title = tabs.tabText(tabs.indexOf(session)).removesuffix(" *") if tabs is not None else ""
+        return {"path": str(document.path) if document is not None and document.path is not None else None,
+                "title": title}
+
+    def _show_notice(self, title, text):
+        notice = QMessageBox(QMessageBox.Icon.Information, title, text, QMessageBox.StandardButton.Ok, self)
+        notice.setModal(False)
+        notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        notice.show()
+        return notice
+
+    def _backup_restore_failed(self, session, document, spec):
+        manifest = getattr(spec, "manifest", None)
+        where = manifest.parent if manifest is not None else (
+            self.workspace.backups.workspace_dir if self.workspace.backups is not None else "")
+        self._show_notice(tr("복원하지 못한 변경 내용"),
+                          tr("저장하지 않은 변경 내용을 복원하지 못했습니다. 백업 파일은 지우지 않았습니다.\n{path}",
+                             path=str(where)))
+        if getattr(spec, "path", None) is not None and document is not None and document.path is not None:
+            session.open_file(document.path)  # show the file as it is on disk
+        elif document is not None:
+            self._close_document(document)
 
     def session_state(self, fresh=False):
         """Describe this window and its file tabs for the session file, or None without any."""
@@ -4655,12 +4731,27 @@ class EditorWindow(QMainWindow):
                 "maximized": self.isMaximized(), "split": self._split, "splitter": self.splitter.sizes(),
                 "active_pane": 1 if self._active_tabs is self.split_tabs else 0, "panes": panes}
 
+    @staticmethod
+    def _edit_position(session):
+        page = session.edit_canvas.page if session.edit_controller is not None and session.edit_canvas else None
+        return {} if page is None else {"top": page.lines[0].offsets[0], "caret": session.edit_canvas.caret}
+
     def _tab_state(self, session, fresh):
         if session._deferred_open:
             return {key: value for key, value in session._restore_spec.items() if key != "current"}
         document = self._document_of(session)
-        if document is None or document.path is None:
-            return None  # unsaved new documents are not restored yet
+        if document is None:
+            return None
+        backups = self.workspace.backups
+        reference = (backups.reference(session._backup_manifest)
+                     if backups is not None and session.edit_dirty else None)
+        if reference is not None:
+            # The backup holds the unsaved content; positions refer to it.
+            meta = self.backup_meta(session)
+            return {"path": meta["path"], "mode": "edit", "backup": reference, "title": meta["title"],
+                    **self._edit_position(session)}
+        if document.path is None:
+            return None  # a new document without a backup has nothing to restore
         state = {"path": str(document.path), "mode": "edit" if session.edit_controller is not None else "read"}
         reader = session.reader
         if reader is not None and getattr(reader, "manual_encoding", False):
@@ -4713,7 +4804,13 @@ class EditorWindow(QMainWindow):
                    for tab in pane]
         self._restore_pending += len(entries)
         for tabs, tab in entries:
-            self.open_file(tab["path"], tabs, tab["mode"], restore=tab)
+            if tab["path"] is None:
+                # A new document has no file to register, but it queues behind
+                # the files registered before it so the tab order is kept.
+                self._registration_pool.submit(
+                    lambda tabs=tabs, tab=tab: self.registered.emit(None, True, None, tabs, "edit", tab))
+            else:
+                self.open_file(tab["path"], tabs, tab["mode"], restore=tab)
         if state["maximized"]:
             self.showMaximized()
         else:
@@ -4738,12 +4835,8 @@ class EditorWindow(QMainWindow):
         missing, self._restore_missing = self._restore_missing, []
         if missing:
             shown = "\n".join(missing[:10]) + ("\n…" if len(missing) > 10 else "")
-            notice = QMessageBox(QMessageBox.Icon.Information, tr("복원하지 못한 파일"),
-                                 tr("다음 파일을 찾을 수 없거나 열 수 없어 복원하지 않았습니다.\n{files}", files=shown),
-                                 QMessageBox.StandardButton.Ok, self)
-            notice.setModal(False)
-            notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
-            notice.show()
+            self._show_notice(tr("복원하지 못한 파일"),
+                              tr("다음 파일을 찾을 수 없거나 열 수 없어 복원하지 않았습니다.\n{files}", files=shown))
         if self._total_tab_count() == 0:
             if self._restore_keep_open:
                 self.open_startup_document()
@@ -4756,6 +4849,9 @@ class EditorWindow(QMainWindow):
             return
         session._deferred_open = False
         spec = session._restore_spec
+        if spec.get("backup") is not None:
+            self._open_backup_tab(session, spec)
+            return
         view = spec.get("view")
         mode = "read" if view == "csv" else spec["mode"]
 
@@ -4792,6 +4888,34 @@ class EditorWindow(QMainWindow):
 
         session.file_opened.connect(opened)
         session.open_file(spec["path"], spec.get("encoding"))
+
+    def _open_backup_tab(self, session, spec):
+        """Rebuild a modified document from its crash backup, falling back to the file on disk."""
+        from types import SimpleNamespace
+
+        from .backup import read_manifest
+
+        backups = self.workspace.backups
+        manifest = backups.manifest_for(spec["backup"]) if backups is not None else None
+        restore = read_manifest(manifest) if manifest is not None else None
+        if restore is None or restore.path != spec["path"]:
+            self._backup_restore_failed(session, self._document_of(session),
+                                        SimpleNamespace(manifest=manifest, path=spec["path"]))
+            return
+
+        def loaded():
+            if session._closed or session.edit_controller is None or session.edit_canvas.page is None:
+                return
+            if "caret" in spec:
+                caret = min(spec["caret"], session.size)
+                session._edit_select(caret, caret, session.edit_canvas.page.revision)
+            if "top" in spec:
+                session._edit_seek(min(spec["top"], session.size))
+
+        session._edit_load_callbacks.append(loaded)
+        if not session.begin_edit_from_backup(restore):
+            session._edit_load_callbacks.remove(loaded)
+            self._backup_restore_failed(session, self._document_of(session), restore)
 
     def _sync_tab_width_actions(self, width):
         action = self.tab_width_actions.get(width)
@@ -5435,9 +5559,15 @@ class EditorWindow(QMainWindow):
             return
         try:
             if self._closing:
-                if created:
+                if created and document is not None:
                     with self._registry_lock:
                         self.registry.remove(document)
+            elif restore["path"] is None:
+                with self._registry_lock:
+                    document = self.registry.new()
+                session = self._create_session(document, restore.get("title") or tr("새 문서"), tabs)
+                session._restore_spec = restore
+                session._deferred_open = True
             elif error:
                 self._restore_missing.append(restore["path"])
             elif created:
@@ -5509,6 +5639,7 @@ class EditorWindow(QMainWindow):
             (session.search_status_changed, self._update_find_dialog_status),
             (session.view_mode_changed, self._sync_toolbar_mode),
             (session.file_opened, self._sync_toolbar_mode),
+            (session.backup_restore_failed, lambda spec: self._backup_restore_failed(session, document, spec)),
         )
         for signal, slot in connections:
             signal.connect(slot)
@@ -5539,6 +5670,8 @@ class EditorWindow(QMainWindow):
         for action in session.findChildren(QAction):
             action.setShortcut("")
         self._sessions[document.id] = session
+        if self.workspace.backups is not None:
+            session.scratch_dir = self.workspace.backups.scratch_dir
         tooltip = str(document.path) if document.path is not None else ""
         self._attach_session(session, document, label, tooltip, tabs)
         return session
@@ -5687,8 +5820,12 @@ class EditorWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
         return True
 
-    def close_tab(self, index, tabs=None):
-        """Close a tab by index in tabs (the primary pane by default)."""
+    def close_tab(self, index, tabs=None, keep_unsaved=False):
+        """Close a tab by index in tabs (the primary pane by default).
+
+        With keep_unsaved, a modified document whose backup was kept for the
+        next start closes without asking.
+        """
         tabs = self.tabs if tabs is None else tabs
         session = tabs.widget(index) if index >= 0 else None
         if session is not None:
@@ -5701,7 +5838,7 @@ class EditorWindow(QMainWindow):
                                              session.edit_dirty or session.edit_saving):
                     QMessageBox.warning(self, tr("문서 닫기"), tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
                     return False
-                if session.edit_dirty:
+                if session.edit_dirty and not (keep_unsaved and session._backup_kept):
                     choice = QMessageBox.question(self, tr("문서 닫기"), tr("변경 내용을 저장하시겠습니까?"),
                         QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
                         QMessageBox.StandardButton.Cancel)
@@ -5754,16 +5891,26 @@ class EditorWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._clear_tab_drag()
-        # Closing the last window quits: record the session before its tabs close.
-        session = self.workspace.session
-        quitting = session is not None and self.workspace.ordered_windows() == [self] and session.begin_quit([self])
+        # Closing the last window quits: with "reopen previous work" modified
+        # documents are backed up and kept instead of asked about, then the
+        # session is recorded before the tabs close.
+        session, backups = self.workspace.session, self.workspace.backups
+        last = self.workspace.ordered_windows() == [self]
+        in_quit = session is not None and session.quitting
+        keep = backups is not None and session is not None and session.enabled() and (last or in_quit)
+        kept_here = keep and not in_quit
+        if kept_here:
+            backups.keep_for_quit([self])
+        quitting = session is not None and last and session.begin_quit([self])
         self._window_close_in_progress = True
         try:
             for tabs in (self.split_tabs, self.tabs):
                 for index in range(tabs.count() - 1, -1, -1):
-                    if not self.close_tab(index, tabs):
+                    if not self.close_tab(index, tabs, keep_unsaved=keep):
                         if quitting:
                             session.cancel_quit()
+                        if kept_here:
+                            backups.cancel_keep([self])
                         event.ignore()
                         return
         finally:
@@ -5801,15 +5948,20 @@ def run(app, paths, primary=None):
     install_qt_translations(app)
     apply_application_theme(current_theme())
     workspace = Workspace(standalone=primary is None)
+    from .backup import BackupKeeper
+    from .paths import runtime_dir
+
+    backups = BackupKeeper(workspace, runtime_dir() / "workspace", app)
     window = EditorWindow(workspace)
     router = _InstanceRouter(workspace, primary) if primary is not None else None
     restored = False
     if primary is not None:
         # Only the primary instance owns the session; a standalone process
         # would overwrite the windows of the running editor.
-        from .paths import runtime_dir
         from .workspace_session import WorkspaceSession, session_path
 
+        # Edit files left by processes that ended without a backup are orphans.
+        backups.remove_ended_without_backups()
         session = WorkspaceSession(workspace, session_path(runtime_dir()), app)
         app.commitDataRequest.connect(session.commit_data, Qt.ConnectionType.DirectConnection)
         restored = session.restore(window, lambda: EditorWindow(workspace))
@@ -5834,6 +5986,7 @@ def run(app, paths, primary=None):
                 session.edit_controller.wait()
             for controller in session._retired_edit_controllers:
                 controller.wait()
+    backups.release()
     return result
 
 

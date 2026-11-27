@@ -1,10 +1,10 @@
 """Record the windows and tabs of the primary instance and restore them at the next start.
 
-Only documents saved to a file are recorded here, and their bytes are never
-stored: a restored tab reopens its file. A recorded position is reused only
-when the file still has the size, modification time and file ID recorded with
-it. Unsaved changes are not part of the session yet; closing still asks about
-them, so nothing is dropped silently.
+File bytes are never stored here: a restored tab reopens its file. A recorded
+position is reused only when the file still has the size, modification time
+and file ID recorded with it. A modified document instead refers to its crash
+backup (see backup.py), which holds the unsaved content; new documents appear
+only that way.
 """
 
 import json
@@ -14,6 +14,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QTimer
 from PySide6.QtWidgets import QMessageBox
 
+from .backup import resolve_reference
 from .i18n import tr
 
 SESSION_VERSION = 1
@@ -61,10 +62,24 @@ def _tab(value):
     if not isinstance(value, dict):
         return None
     path = value.get("path")
-    if not isinstance(path, str) or not path or "\0" in path or len(path) > 32767:
+    backup = value.get("backup")
+    if resolve_reference(".", backup) is None:
+        backup = None
+    if path is None and backup is None:
+        return None
+    if path is not None and (not isinstance(path, str) or not path or "\0" in path or len(path) > 32767):
         return None
     tab = {"path": path, "mode": value.get("mode") if value.get("mode") in MODES else "read",
            "current": value.get("current") is True}
+    if backup is not None:
+        # Unsaved content: positions refer to the backup, not to the file.
+        tab.update(mode="edit", backup=backup)
+        if isinstance(value.get("title"), str):
+            tab["title"] = value["title"][:260]
+        for key in ("top", "caret"):
+            if _int(value.get(key)) is not None:
+                tab[key] = value[key]
+        return tab
     if value.get("encoding") in MANUAL_ENCODINGS:
         tab["encoding"] = value["encoding"]
     view = value.get("view")
@@ -215,6 +230,10 @@ class WorkspaceSession(QObject):
         if any(window._restore_pending for window in self._workspace.ordered_windows()):
             return
         self._write(self.snapshot())
+
+    @property
+    def quitting(self):
+        return self._final is not None
 
     def begin_quit(self, windows):
         """Record windows before quitting closes their tabs; False if a quit is already recording."""

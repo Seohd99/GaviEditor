@@ -24,6 +24,10 @@ EN = {
     "다음 파일을 찾을 수 없거나 열 수 없어 복원하지 않았습니다.\n{files}":
         "These files could not be found or opened, so they were not restored.\n{files}",
     "저장하지 않은 문서": "Unsaved Documents",
+    "백업을 기록하지 못했습니다.": "Could not write the backup.",
+    "복원하지 못한 변경 내용": "Changes Not Restored",
+    "저장하지 않은 변경 내용을 복원하지 못했습니다. 백업 파일은 지우지 않았습니다.\n{path}":
+        "Unsaved changes could not be restored. The backup files were kept.\n{path}",
     "저장하지 않은 문서가 {count}개 있습니다. Windows 종료를 취소하고 저장할까요?":
         "There are {count} unsaved documents. Cancel the Windows shutdown to save them?",
     "파일을 어떤 모드로 열까요?": "How would you like to open the file?",

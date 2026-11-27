@@ -8,6 +8,10 @@ is shown unchanged.
 ERRORS_KO = {
     # Native engine (core/src)
     "cannot allocate scratch file": "임시 파일을 만들 수 없습니다.",
+    "backup base changed": "백업의 기준 파일이 그 뒤에 바뀌었습니다.",
+    "backup added file truncated": "백업의 편집 내용 파일이 잘려 있습니다.",
+    "invalid backup piece": "백업 내용이 올바르지 않습니다.",
+    "backup copy limit exceeded": "백업에 복사해야 할 내용이 상한보다 큽니다.",
     "destination exists": "대상 파일이 이미 있습니다.",
     "destination is read only": "대상 파일이 읽기 전용입니다.",
     "document contains invalid UTF-8": "문서에 잘못된 UTF-8이 있습니다.",

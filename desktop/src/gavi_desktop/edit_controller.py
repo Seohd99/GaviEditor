@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from dataclasses import replace
 from itertools import pairwise
+from pathlib import Path
 from threading import Event, RLock
 
 from PySide6.QtCore import QObject, Signal
@@ -60,11 +61,20 @@ class EditController(QObject):
     newline_ready = Signal(object, object, object)
     format_promoted = Signal()
     format_changed = Signal(str, bool)
+    # (revision or None, manifest path or None, error text or None) after a crash backup.
+    backup_finished = Signal(object, object, object)
 
     def __init__(self, factory, path=None, parent=None, *, manual_utf8=False,
                  view_encoding="utf-8", manual_encoding=False, open_control=None,
-                 expected_source=None):
+                 expected_source=None, scratch_dir=None, restore=None):
         super().__init__(parent)
+        # Where encoded snapshots go (the factory places the added file), and
+        # a backup.read_manifest() spec to rebuild the document from instead
+        # of opening path.
+        self._scratch_dir = scratch_dir
+        self._restore = restore
+        self._manifest = None
+        self._keep_files = False
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gavi-edit")
         self._position_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gavi-position")
         self._lock = RLock()
@@ -162,11 +172,96 @@ class EditController(QObject):
         self._position_pool.shutdown(wait=True, cancel_futures=True)
         self._close_csv_store()
         session, self._session = self._session, None
+        if not self._keep_files and self._manifest is not None:
+            # Closed normally: its backup is no longer needed.
+            with suppress(OSError):
+                self._manifest.unlink(missing_ok=True)
         if session is not None:
             from .encoded_document import EncodedDocument
 
             if isinstance(session.document, EncodedDocument):
+                if self._keep_files:
+                    session.document.snapshot.close = lambda: None
                 session.document.close()
+
+    def _submit_backup_work(self, operation, *args):
+        with self._lock:
+            if self._closed:
+                return None
+            future = self._pool.submit(operation, *args)
+            self._active.add(future)
+            future.add_done_callback(self._forget)
+            return future
+
+    def backup(self, meta):
+        """Queue a crash backup after pending edits; returns a Future, or None when closed.
+
+        meta carries the document path and title; the manifest goes next to
+        the added file. backup_finished reports the result on the GUI thread.
+        """
+        return self._submit_backup_work(self._backup, dict(meta))
+
+    def _backup(self, meta):
+        try:
+            revision, manifest = self._write_backup(meta)
+        except Exception as exc:  # a failed backup must not interrupt editing
+            self.backup_finished.emit(None, None, error_text(exc))
+            raise
+        self.backup_finished.emit(revision, manifest, None)
+        return revision, manifest
+
+    def _write_backup(self, meta):
+        from .backup import (
+            BACKUP_COPY_LIMIT,
+            manifest_from_state,
+            manifest_path,
+            write_json,
+        )
+        from .encoded_document import EncodedDocument
+        from .encoded_snapshot import EncodedSnapshot
+
+        session = self._session
+        if session is None:
+            raise RuntimeError("document is not open")
+        document = session.document
+        meta["skip_bom"] = self._position_index.skip_bom
+        meta.setdefault("kind", "utf8" if meta.get("path") else "new")
+        if isinstance(document, EncodedDocument):
+            snapshot = document.snapshot
+            if not isinstance(snapshot, EncodedSnapshot):
+                raise TypeError("documents converted from UTF-8 cannot be backed up")
+            identity, size, mtime = document.source._fingerprint
+            meta.update(kind="encoded", snapshot=snapshot.path.name, source_encoding=snapshot.source_encoding,
+                        source_bom=snapshot.source_bom, model_may_have_bom=document.model_may_have_bom,
+                        source_fingerprint=[list(identity) if identity else None, size, mtime])
+        state = document.backup_state(BACKUP_COPY_LIMIT)
+        manifest = manifest_path(state["added_path"])
+        if meta["kind"] == "encoded" and Path(snapshot.path).parent != manifest.parent:
+            raise ValueError("snapshot is outside the backup directory")
+        if not write_json(manifest, manifest_from_state(state, meta)):
+            raise OSError(tr("백업을 기록하지 못했습니다."))
+        self._manifest = manifest
+        return state["revision"], manifest
+
+    def keep_backup(self, keep=True):
+        """Keep (or again delete) the added file, snapshot and manifest when this document closes."""
+        return self._submit_backup_work(self._keep_backup, keep)
+
+    def _keep_backup(self, keep):
+        session = self._session
+        if session is None or (keep and self._manifest is None):
+            raise RuntimeError("no backup to keep")
+        session.document.keep_scratch(keep)
+        self._keep_files = keep
+
+    def discard_backup(self):
+        """Remove this document's manifest, e.g. after it became unmodified."""
+        return self._submit_backup_work(self._discard_backup)
+
+    def _discard_backup(self):
+        manifest, self._manifest = self._manifest, None
+        if manifest is not None:
+            manifest.unlink(missing_ok=True)
 
     def wait(self):
         self._pool.shutdown(wait=True, cancel_futures=False)
@@ -272,6 +367,9 @@ class EditController(QObject):
             self.settled.emit()
 
     def _open(self, factory, path):
+        if self._restore is not None:
+            self._open_backup(self._restore)
+            return
         if path is not None and self._view_encoding != "utf-8":
             from .encoded_document import EncodedDocument
             from .encoded_save import TrackedSource
@@ -289,6 +387,7 @@ class EditController(QObject):
                 if self._open_control is None:
                     raise RuntimeError(tr("인코딩 변환 진행 상태를 사용할 수 없습니다."))
                 snapshot = prepare_encoded_snapshot(source, self._view_encoding, source_bom=guess.bom,
+                                                    directory=self._scratch_dir,
                                                     cancelled=self._open_control.is_cancelled,
                                                     progress=self._open_control.update)
                 source.close_read()
@@ -313,6 +412,36 @@ class EditController(QObject):
         self._position_index.skip_bom = bool(guess.bom and guess.encoding == "utf-8")
         self._session = EditingSession(document, start_offset=3 if self._position_index.skip_bom else 0)
         self.encoding_detected.emit(guess)
+
+    def _open_backup(self, spec):
+        """Rebuild the document from a backup manifest (see backup.read_manifest)."""
+        from types import SimpleNamespace
+
+        from gavi_core import EditableDocument
+
+        native = EditableDocument.restore(str(spec.added_path), spec.added_len, spec.pieces, spec.base,
+                                          track_base=spec.kind != "new")
+        document = native
+        if spec.kind == "encoded":
+            from .encoded_document import EncodedDocument
+            from .encoded_save import TrackedSource
+            from .encoded_snapshot import EncodedSnapshot
+
+            source = TrackedSource(spec.path)
+            try:
+                if source._fingerprint != spec.source_fingerprint:
+                    # Changed since the backup: keep the recorded identity so
+                    # saving over it is refused like any external change.
+                    source._fingerprint = spec.source_fingerprint
+            finally:
+                source.close_read()
+            snapshot = EncodedSnapshot(Path(spec.snapshot_path), spec.source_encoding, spec.source_bom)
+            document = EncodedDocument(native, source, snapshot, model_may_have_bom=spec.model_may_have_bom)
+        self._manifest = Path(spec.manifest)
+        self._position_index.skip_bom = spec.skip_bom
+        self._session = EditingSession(document, start_offset=3 if spec.skip_bom else 0)
+        self.encoding_detected.emit(SimpleNamespace(encoding=spec.encoding, bom=spec.bom, confidence="certain",
+                                                    candidates=()))
 
     def _publish(self, ensure_caret=True, nearby=False):
         document = self._session.document
