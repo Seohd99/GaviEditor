@@ -1206,6 +1206,11 @@ class Window(QMainWindow):
         self._csv_pending = None
         self._csv_generation = 0
         self._csv_separator = None
+        # A tab restored from the session opens its file when first shown;
+        # until then _restore_spec describes it.
+        self._restore_spec = None
+        self._deferred_open = False
+        self._edit_load_callbacks = []  # run once when the edit model shows its first page
         file_menu = self.menuBar().addMenu(tr("파일"))
         self._action(file_menu, tr("열기…"), "Ctrl+O", self.open_dialog)
         move_menu = self.menuBar().addMenu(tr("이동"))
@@ -1508,6 +1513,10 @@ class Window(QMainWindow):
         self._edit_loaded = True
         self.size = size
         self.edit_canvas.show_edit_page(page, selection, size)
+        if self._edit_load_callbacks:
+            callbacks, self._edit_load_callbacks = self._edit_load_callbacks, []
+            for callback in callbacks:
+                QTimer.singleShot(0, callback)
         self._update_edit_syntax(page, size)
         self._set_edit_canvas_enabled(not self.edit_saving)
         if self.csv_model is not None:
@@ -3443,6 +3452,20 @@ class Workspace:
         # True when this process could not join the running editor, so its
         # windows do not share tabs or documents with it.
         self.standalone = standalone
+        self.session = None  # WorkspaceSession of the primary instance
+        self._window_sequence = 0
+
+    def next_window_sequence(self):
+        self._window_sequence += 1
+        return self._window_sequence
+
+    def ordered_windows(self):
+        """Open windows in the order they were created."""
+        return sorted((window for window in self.windows if not window._closing), key=lambda window: window._sequence)
+
+    def dirty_documents(self):
+        with self.lock:
+            return [document for document in self.registry if document.modified]
 
     def request_target(self):
         """Return the window that receives forwarded files, or None."""
@@ -3538,6 +3561,8 @@ class _InstanceRouter(QObject):
             self._drain()
             if self._workspace.request_target() is not None:
                 return
+        if self._workspace.session is not None:
+            self._workspace.session.finish_quit()
         self._primary.close()
         QApplication.instance().quit()
 
@@ -3740,7 +3765,7 @@ def _repolish(widget):
 class EditorWindow(QMainWindow):
     """Own independent viewer sessions until their background workers stop."""
 
-    registered = Signal(object, bool, object, object, str)
+    registered = Signal(object, bool, object, object, str, object)
     save_target_prepared = Signal(object)
 
     def __init__(self, workspace=None):
@@ -3761,8 +3786,15 @@ class EditorWindow(QMainWindow):
         self._session_connections = {}
         self._retired = []
         self._closing = False
+        self._sequence = self.workspace.next_window_sequence()
         if self.workspace.last_active is None or self.workspace.last_active._closing:
             self.workspace.last_active = self
+        # Session restore: registrations still running, the saved layout to
+        # apply once they finish, and files that could not be reopened.
+        self._restore_pending = 0
+        self._restore_layout = None
+        self._restore_missing = []
+        self._restore_keep_open = False
         self._window_close_in_progress = False
         self._close_after_save = None
         self._find_dialog = None
@@ -3854,12 +3886,26 @@ class EditorWindow(QMainWindow):
             target_menu.addAction(action)
             self.open_target_actions[target] = action
         font_settings().open_target_changed.connect(self._sync_open_target_actions)
+        startup_menu = file_menu.addMenu(tr("시작할 때"))
+        self.startup_actions = {}
+        startup_group = QActionGroup(self)
+        startup_group.setExclusive(True)
+        for startup, label in (("restore", tr("이전 작업 이어서 열기")), ("new", tr("새로 시작"))):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(startup == font_settings().startup_mode())
+            action.triggered.connect(lambda _checked=False, startup=startup: self.set_startup_mode(startup))
+            startup_group.addAction(action)
+            startup_menu.addAction(action)
+            self.startup_actions[startup] = action
+        font_settings().startup_mode_changed.connect(self._sync_startup_actions)
         save_action =self._action(file_menu, tr("저장"), "Ctrl+S", lambda: self.save_current(False))
         self._action(file_menu, tr("다른 이름으로 저장…"), "Ctrl+Shift+S", lambda: self.save_current(True))
         self._action(file_menu, tr("다른 인코딩으로 사본 저장…"), "", self.export_current)
         self._action(file_menu, tr("새 창"), "Ctrl+Shift+N", self.new_window)
         self._action(file_menu, tr("현재 탭 닫기"), "Ctrl+W",
                      lambda: self.close_tab(self._active_tabs.currentIndex(), self._active_tabs))
+        self._action(file_menu, tr("끝내기"), "", self.quit_application)
         edit_menu = self.menuBar().addMenu(tr("편집"))
         self._action(edit_menu, tr("편집 시작"), "Ctrl+E", self.start_edit_current)
         undo_action = self._action(edit_menu, tr("실행 취소"), "Ctrl+Z", lambda: self._edit_current("undo"))
@@ -4034,6 +4080,7 @@ class EditorWindow(QMainWindow):
         tabs.tabBarDoubleClicked.connect(lambda index, tabs=tabs: self.detach_tab(index, tabs))
         tabs.tabBarClicked.connect(lambda _index, tabs=tabs: self._set_active_tabs(tabs))
         tabs.currentChanged.connect(lambda _index: self._sync_toolbar_mode())
+        tabs.currentChanged.connect(lambda _index, tabs=tabs: self._open_deferred(tabs.currentWidget()))
         return tabs
 
     def _pane_frame(self, tabs):
@@ -4566,6 +4613,185 @@ class EditorWindow(QMainWindow):
         action = self.open_target_actions.get(target)
         if action is not None:
             action.setChecked(True)
+
+    def set_startup_mode(self, startup):
+        settings = font_settings()
+        if settings.set_startup_mode(startup) and not settings.flush():
+            QMessageBox.warning(self, tr("시작할 때"), tr("설정 파일에 저장하지 못했습니다.\n{path}",
+                                                     path=settings.last_save_error))
+
+    def _sync_startup_actions(self, startup):
+        action = self.startup_actions.get(startup)
+        if action is not None:
+            action.setChecked(True)
+
+    def quit_application(self):
+        """Close every window of this process; the session records them all first."""
+        windows = self.workspace.ordered_windows()
+        session = self.workspace.session
+        began = session is not None and session.begin_quit(windows)
+        for window in windows:
+            if not window.close():
+                if began:
+                    session.cancel_quit()
+                return False
+        return True
+
+    def session_state(self, fresh=False):
+        """Describe this window and its file tabs for the session file, or None without any."""
+        panes = []
+        for tabs in (self.tabs, self.split_tabs):
+            pane = []
+            for index in range(tabs.count()):
+                state = self._tab_state(tabs.widget(index), fresh)
+                if state is not None:
+                    state["current"] = index == tabs.currentIndex()
+                    pane.append(state)
+            panes.append(pane)
+        if not panes[0] and not panes[1]:
+            return None
+        geometry = self.normalGeometry() if self.isMaximized() or self.isMinimized() else self.geometry()
+        return {"geometry": [geometry.x(), geometry.y(), geometry.width(), geometry.height()],
+                "maximized": self.isMaximized(), "split": self._split, "splitter": self.splitter.sizes(),
+                "active_pane": 1 if self._active_tabs is self.split_tabs else 0, "panes": panes}
+
+    def _tab_state(self, session, fresh):
+        if session._deferred_open:
+            return {key: value for key, value in session._restore_spec.items() if key != "current"}
+        document = self._document_of(session)
+        if document is None or document.path is None:
+            return None  # unsaved new documents are not restored yet
+        state = {"path": str(document.path), "mode": "edit" if session.edit_controller is not None else "read"}
+        reader = session.reader
+        if reader is not None and getattr(reader, "manual_encoding", False):
+            state["encoding"] = reader.view_encoding
+        if session.csv_view is not None and session._csv_separator:
+            state["view"], state["separator"] = "csv", session._csv_separator.decode("latin-1")
+        elif session.markdown_preview_active():
+            state["view"] = "markdown"
+        # Positions only mean something for the bytes they were taken from.
+        if document.modified or reader is None:
+            return state
+        fingerprint = getattr(reader, "source_fingerprint", None)
+        if fresh:
+            from .encoded_save import _fingerprint
+
+            try:
+                fingerprint = _fingerprint(Path(document.path).stat())
+            except OSError:
+                fingerprint = None
+        if fingerprint is None:
+            return state
+        from .workspace_session import fingerprint_value
+
+        state["fingerprint"] = fingerprint_value(fingerprint)
+        page = session.edit_canvas.page if session.edit_controller is not None else None
+        if page is not None:
+            state["top"], state["caret"] = page.lines[0].offsets[0], session.edit_canvas.caret
+        elif session.edit_controller is None:
+            state["top"] = session.viewer.offset
+        return state
+
+    def restore_session_state(self, state, keep_open=False):
+        """Recreate a saved window: geometry and split now, tabs as their files register.
+
+        ``keep_open`` keeps this window with a new document when none of its
+        files can be reopened; other windows close instead.
+        """
+        geometry = state.get("geometry")
+        if geometry is not None:
+            rect = QRect(*geometry)
+            if any(screen.availableGeometry().intersects(rect) for screen in QGuiApplication.screens()):
+                self.setGeometry(rect)
+            else:
+                self.resize(rect.size())
+        if state["split"]:
+            self.set_split(True)
+        self._restore_layout = state
+        self._restore_keep_open = keep_open
+        entries = [(tabs, tab) for tabs, pane in zip((self.tabs, self.split_tabs), state["panes"], strict=True)
+                   for tab in pane]
+        self._restore_pending += len(entries)
+        for tabs, tab in entries:
+            self.open_file(tab["path"], tabs, tab["mode"], restore=tab)
+        if state["maximized"]:
+            self.showMaximized()
+        else:
+            self.show()
+
+    def _finish_restore(self):
+        layout, self._restore_layout = self._restore_layout, None
+        if layout is None:
+            return
+        for tabs in (self.tabs, self.split_tabs):
+            current = next((tabs.widget(index) for index in range(tabs.count())
+                            if tabs.widget(index)._restore_spec and tabs.widget(index)._restore_spec["current"]), None)
+            if current is not None:
+                tabs.setCurrentWidget(current)
+        if self._split and self.split_tabs.count() == 0:
+            self.set_split(False)
+        if self._split and "splitter" in layout:
+            self.splitter.setSizes(layout["splitter"])
+        self._set_active_tabs(self.split_tabs if layout["active_pane"] == 1 and self._split else self.tabs)
+        for tabs in (self.tabs, self.split_tabs):
+            self._open_deferred(tabs.currentWidget())
+        missing, self._restore_missing = self._restore_missing, []
+        if missing:
+            shown = "\n".join(missing[:10]) + ("\n…" if len(missing) > 10 else "")
+            notice = QMessageBox(QMessageBox.Icon.Information, tr("복원하지 못한 파일"),
+                                 tr("다음 파일을 찾을 수 없거나 열 수 없어 복원하지 않았습니다.\n{files}", files=shown),
+                                 QMessageBox.StandardButton.Ok, self)
+            notice.setModal(False)
+            notice.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+            notice.show()
+        if self._total_tab_count() == 0:
+            if self._restore_keep_open:
+                self.open_startup_document()
+            else:
+                QTimer.singleShot(0, self.close)
+
+    def _open_deferred(self, session):
+        """Open the file of a restored tab the first time it is shown."""
+        if session is None or not session._deferred_open:
+            return
+        session._deferred_open = False
+        spec = session._restore_spec
+        view = spec.get("view")
+        mode = "read" if view == "csv" else spec["mode"]
+
+        def opened():
+            session.file_opened.disconnect(opened)
+            reader = session.reader
+            fingerprint = spec.get("fingerprint")
+            from .workspace_session import fingerprint_value
+
+            same = (fingerprint is not None and reader is not None
+                    and fingerprint_value(getattr(reader, "source_fingerprint", None)) == fingerprint)
+            if view == "csv":
+                QTimer.singleShot(0, lambda: session.start_csv(spec["separator"].encode("latin-1")))
+                return
+            if mode == "edit":
+                def edit_loaded():
+                    if session._closed or session.edit_controller is None:
+                        return
+                    if same and "caret" in spec:
+                        caret = spec["caret"]
+                        session._edit_select(caret, caret, session.edit_canvas.page.revision)
+                    if same and "top" in spec:
+                        session._edit_seek(spec["top"])
+                    if view == "markdown" and not session.markdown_preview_active():
+                        session.toggle_markdown_preview()
+
+                session._edit_load_callbacks.append(edit_loaded)
+                QTimer.singleShot(0, lambda: session._closed or session.begin_edit())
+                return
+            if same and spec.get("top"):
+                QTimer.singleShot(0, lambda: session.seek(spec["top"]))
+            if view == "markdown":
+                QTimer.singleShot(0, lambda: session.markdown_preview_active() or session.toggle_markdown_preview())
+
+        session.file_opened.connect(opened)
+        session.open_file(spec["path"], spec.get("encoding"))
 
     def _sync_tab_width_actions(self, width):
         action = self.tab_width_actions.get(width)
@@ -5173,7 +5399,8 @@ class EditorWindow(QMainWindow):
                     self._close_document(document)
                 return
 
-    def open_file(self, path, tabs=None, mode="read"):
+    def open_file(self, path, tabs=None, mode="read", restore=None):
+        """Open path in a tab of tabs. ``restore`` (a session tab) defers reading until the tab is shown."""
         if self._closing:
             return
         # Keep the pane chosen when opening started; registration is async.
@@ -5197,12 +5424,33 @@ class EditorWindow(QMainWindow):
                             return
                         break
             except (OSError, ValueError, RuntimeError) as exc:
-                self.registered.emit(None, False, error_text(exc), tabs, mode)
+                self.registered.emit(None, False, error_text(exc), tabs, mode, restore)
             else:
-                self.registered.emit(document, created, None, tabs, mode)
+                self.registered.emit(document, created, None, tabs, mode, restore)
         self._registration_pool.submit(register)
 
-    def _registered(self, document, created, error, tabs, mode):
+    def _registered(self, document, created, error, tabs, mode, restore=None):
+        if restore is None:
+            self._open_registered(document, created, error, tabs, mode)
+            return
+        try:
+            if self._closing:
+                if created:
+                    with self._registry_lock:
+                        self.registry.remove(document)
+            elif error:
+                self._restore_missing.append(restore["path"])
+            elif created:
+                session = self._create_session(document, document.path.name, tabs)
+                session._restore_spec = restore
+                session._deferred_open = True
+            # A file listed twice in the session keeps its first tab.
+        finally:
+            self._restore_pending -= 1
+            if self._restore_pending == 0 and not self._closing:
+                self._finish_restore()
+
+    def _open_registered(self, document, created, error, tabs, mode):
         if self._closing:
             if created:
                 with self._registry_lock:
@@ -5506,11 +5754,16 @@ class EditorWindow(QMainWindow):
 
     def closeEvent(self, event):
         self._clear_tab_drag()
+        # Closing the last window quits: record the session before its tabs close.
+        session = self.workspace.session
+        quitting = session is not None and self.workspace.ordered_windows() == [self] and session.begin_quit([self])
         self._window_close_in_progress = True
         try:
             for tabs in (self.split_tabs, self.tabs):
                 for index in range(tabs.count() - 1, -1, -1):
                     if not self.close_tab(index, tabs):
+                        if quitting:
+                            session.cancel_quit()
                         event.ignore()
                         return
         finally:
@@ -5547,10 +5800,23 @@ def run(app, paths, primary=None):
     set_language(font_settings().language())
     install_qt_translations(app)
     apply_application_theme(current_theme())
-    window = EditorWindow(Workspace(standalone=primary is None))
-    router = _InstanceRouter(window.workspace, primary) if primary is not None else None
-    window.show()
-    if not window.open_paths(list(paths)):
+    workspace = Workspace(standalone=primary is None)
+    window = EditorWindow(workspace)
+    router = _InstanceRouter(workspace, primary) if primary is not None else None
+    restored = False
+    if primary is not None:
+        # Only the primary instance owns the session; a standalone process
+        # would overwrite the windows of the running editor.
+        from .paths import runtime_dir
+        from .workspace_session import WorkspaceSession, session_path
+
+        session = WorkspaceSession(workspace, session_path(runtime_dir()), app)
+        app.commitDataRequest.connect(session.commit_data, Qt.ConnectionType.DirectConnection)
+        restored = session.restore(window, lambda: EditorWindow(workspace))
+    if not restored:
+        window.show()
+    target = workspace.request_target() or window
+    if not target.open_paths(list(paths)) and not restored:
         window.open_startup_document()
     try:
         result = app.exec()

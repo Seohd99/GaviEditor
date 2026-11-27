@@ -279,3 +279,18 @@ def test_open_target_defaults_to_tab_and_persists():
     invalid = fs.FontSettings()
     assert invalid.open_target() == "tab"
     assert invalid.load_problems == ("open_target",)
+
+
+def test_startup_mode_defaults_to_restore_and_persists():
+    app()
+    settings = fs.FontSettings()
+    assert settings.startup_mode() == "restore"
+    assert settings.set_startup_mode("new")
+    with pytest.raises(ValueError):
+        settings.set_startup_mode("later")
+    assert settings.flush()
+    assert fs.FontSettings().startup_mode() == "new"
+    write_config("[session]\nstartup=sometimes\n")
+    invalid = fs.FontSettings()
+    assert invalid.startup_mode() == "restore"
+    assert invalid.load_problems == ("startup",)

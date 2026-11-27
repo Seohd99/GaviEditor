@@ -16,6 +16,16 @@ EN = {
     "탐색기에서 파일을 열 때": "When Opening Files from Explorer",
     "기존 창에 탭으로 열기": "Open as a Tab in the Existing Window",
     "{name} (독립 실행)": "{name} (Standalone)",
+    "시작할 때": "On Startup",
+    "이전 작업 이어서 열기": "Reopen Previous Work",
+    "새로 시작": "Start Fresh",
+    "끝내기": "Exit",
+    "복원하지 못한 파일": "Files Not Restored",
+    "다음 파일을 찾을 수 없거나 열 수 없어 복원하지 않았습니다.\n{files}":
+        "These files could not be found or opened, so they were not restored.\n{files}",
+    "저장하지 않은 문서": "Unsaved Documents",
+    "저장하지 않은 문서가 {count}개 있습니다. Windows 종료를 취소하고 저장할까요?":
+        "There are {count} unsaved documents. Cancel the Windows shutdown to save them?",
     "파일을 어떤 모드로 열까요?": "How would you like to open the file?",
     "이미 열린 파일은 기존 탭으로 이동합니다.": "Files already open will switch to their existing tab.",
     "읽기 모드": "Read Mode",

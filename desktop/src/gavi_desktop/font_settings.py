@@ -24,6 +24,8 @@ SETTINGS_APPLICATION = APP_DIR_NAME
 OPEN_MODES = ("ask", "read", "edit")
 # Where files opened from Explorer or another launch go in the running editor.
 OPEN_TARGETS = ("tab", "window")
+# Whether a start restores the windows and tabs of the last session.
+STARTUP_MODES = ("restore", "new")
 TAB_WIDTHS = (2, 4, 8)
 DEFAULT_TAB_WIDTH = 4
 MAX_TAB_WIDTH = 16
@@ -31,7 +33,7 @@ SAVE_DELAY_MS = 500
 _GROUP = "font"
 _VIEW_GROUP = "view"
 _FONT_KEYS = ("font_family", "font_size", "font_weight", "font_italic")
-_KEYS = (*_FONT_KEYS, "show_line_numbers", "tab_width", "language", "theme", "open_mode", "open_target")
+_KEYS = (*_FONT_KEYS, "show_line_numbers", "tab_width", "language", "theme", "open_mode", "open_target", "startup")
 _MAX_FAMILY_LENGTH = 256
 _WEIGHTS = tuple(QFont.Weight(value) for value in range(100, 1000, 100))
 
@@ -162,6 +164,7 @@ class FontSettings(QObject):
     language_changed = Signal(str)
     open_mode_changed = Signal(str)
     open_target_changed = Signal(str)
+    startup_mode_changed = Signal(str)
     theme_changed = Signal(str)
     tab_width_changed = Signal(int)
 
@@ -174,6 +177,7 @@ class FontSettings(QObject):
         self._language = DEFAULT_LANGUAGE
         self._open_mode = "ask"
         self._open_target = "tab"
+        self._startup = "restore"
         self._theme_override = None
         # Only keys changed here (or unreadable on load) are written, so a
         # save never reverts what another process changed in the meantime.
@@ -305,6 +309,20 @@ class FontSettings(QObject):
         self.open_target_changed.emit(target)
         return True
 
+    def startup_mode(self):
+        """``restore`` reopens the last session's windows and tabs; ``new`` starts empty."""
+        return self._startup
+
+    def set_startup_mode(self, mode):
+        if mode not in STARTUP_MODES:
+            raise ValueError(f"unsupported startup mode: {mode}")
+        if mode == self._startup:
+            return False
+        self._startup = mode
+        self._changed("startup")
+        self.startup_mode_changed.emit(mode)
+        return True
+
     def line_numbers(self):
         return self._line_numbers
 
@@ -363,6 +381,7 @@ class FontSettings(QObject):
         language = DEFAULT_LANGUAGE
         open_mode = "ask"
         open_target = "tab"
+        startup = "restore"
         theme_override = None
         problems = []
         if settings.status() != QSettings.Status.NoError:
@@ -406,6 +425,12 @@ class FontSettings(QObject):
                     open_target = value.strip()
                 else:
                     problems.append("open_target")
+            value = settings.value("session/startup")
+            if value is not None:
+                if isinstance(value, str) and value.strip() in STARTUP_MODES:
+                    startup = value.strip()
+                else:
+                    problems.append("startup")
             settings.beginGroup(_GROUP)
             values = {key: settings.value(key) for key in _FONT_KEYS}
             settings.endGroup()
@@ -428,6 +453,7 @@ class FontSettings(QObject):
         self._language = language
         self._open_mode = open_mode
         self._open_target = open_target
+        self._startup = startup
         self._theme_override = theme_override
         # Invalid entries are rewritten with the values in use on the next save.
         self._dirty = set(_KEYS) if "settings" in problems else set(problems)
@@ -438,12 +464,14 @@ class FontSettings(QObject):
                 "font_weight": int(self._font.weight()), "font_italic": self._font.italic(),
                 "show_line_numbers": self._line_numbers, "tab_width": self._tab_width,
                 "language": self._language, "theme": self._theme_override,
-                "open_mode": self._open_mode, "open_target": self._open_target}
+                "open_mode": self._open_mode, "open_target": self._open_target, "startup": self._startup}
 
     @staticmethod
     def _setting_key(key):
         if key in _FONT_KEYS:
             return f"{_GROUP}/{key}"
+        if key == "startup":
+            return "session/startup"
         if key in ("open_mode", "open_target"):
             return f"open/{key.removeprefix('open_')}"
         return f"{_VIEW_GROUP}/{key}"
