@@ -22,6 +22,7 @@ from PySide6.QtGui import (
     QAction,
     QActionGroup,
     QColor,
+    QGuiApplication,
     QIcon,
     QKeySequence,
     QPainter,
@@ -3602,6 +3603,11 @@ class _TabDragTracker(QObject):
         return False
 
 
+def _insertion_index(bar, x):
+    """Tab slot at bar x: before the first tab whose center lies right of x."""
+    return next((index for index in range(bar.count()) if x < bar.tabRect(index).center().x()), bar.count())
+
+
 def _tab_ghost_pixmap(bar, index):
     """Return a translucent snapshot of one tab to follow the cursor."""
     source = bar.grab(bar.tabRect(index))
@@ -3780,6 +3786,17 @@ class EditorWindow(QMainWindow):
         self._drag_ghost.setObjectName("tabDragGhost")
         self._drag_ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self._drag_ghost.hide()
+        # Outside this window the in-window ghost is clipped, so a small
+        # top-level copy follows the cursor there (beside it, so it never
+        # hides the window under the cursor from topLevelAt()).
+        self._float_ghost = QLabel(self, Qt.WindowType.ToolTip | Qt.WindowType.FramelessWindowHint
+                                   | Qt.WindowType.WindowTransparentForInput
+                                   | Qt.WindowType.WindowDoesNotAcceptFocus)
+        self._float_ghost.setObjectName("tabDragFloatingGhost")
+        self._float_ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._float_ghost.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self._float_ghost.hide()
+        self._drag_external = None  # another window showing where the dragged tab would land
         self._drop_overlay = _TabDropOverlay(self)
         # Insertion marker is a separate widget so it stays above the ghost.
         self._drop_marker = QFrame(self)
@@ -4131,20 +4148,71 @@ class EditorWindow(QMainWindow):
             if (global_pos - self._drag_start).manhattanLength() < QApplication.startDragDistance():
                 return
             self._drag_pixmap = _tab_ghost_pixmap(source.tabBar(), source.indexOf(self._dragged_session))
-            self._drag_ghost.setPixmap(self._drag_pixmap)
-            self._drag_ghost.adjustSize()
+            for ghost in (self._drag_ghost, self._float_ghost):
+                ghost.setPixmap(self._drag_pixmap)
+                ghost.adjustSize()
             QApplication.setOverrideCursor(Qt.CursorShape.ClosedHandCursor)
             self._drag_cursor = True
-        self._update_tab_drag(source, self.mapFromGlobal(global_pos))
+        self._update_tab_drag(source, global_pos)
 
     def _tab_drag_release(self, event):
         session, started = self._dragged_session, self._drag_pixmap is not None
+        global_pos = event.globalPosition().toPoint()
+        kind, window = self._drag_destination(global_pos) if started else ("here", self)
         self._clear_tab_drag()
         source = self.tabs_of(session)
-        if started and source is not None:
-            self._drop_tab_at(session, source, self.mapFromGlobal(event.globalPosition().toPoint()))
+        if not started or source is None:
+            return
+        if kind == "window":
+            tabs, index = window._external_drop_target(global_pos)
+            self.move_session_to_window(session, window, tabs, index)
+        elif kind == "new":
+            self.detach_tab(source.indexOf(session), source, global_pos)
+        elif kind == "here":
+            self._drop_tab_at(session, source, self.mapFromGlobal(global_pos))
 
-    def _update_tab_drag(self, source, pos):
+    # A drop must be this far outside the window frame to open a new window,
+    # so releasing just past the edge still cancels.
+    DETACH_MARGIN = 24
+
+    def _drag_destination(self, global_pos):
+        """Where a tab dropped at global_pos goes: ``here``, ``window`` (another one), ``new`` or ``none``."""
+        widget = QApplication.topLevelAt(global_pos)
+        window = widget.window() if widget is not None else None
+        if window is self:
+            return "here", self
+        if window is not None and getattr(window, "workspace", None) is self.workspace and not window._closing:
+            return "window", window
+        margin = self.DETACH_MARGIN
+        if self.frameGeometry().adjusted(-margin, -margin, margin, margin).contains(global_pos):
+            return "here", self
+        # The last tab cannot leave: the window would be left empty.
+        return ("new", None) if self._total_tab_count() > 1 else ("none", None)
+
+    def _set_external_preview(self, window, global_pos):
+        if self._drag_external is not None and self._drag_external is not window:
+            try:
+                self._drag_external._hide_drop_preview()
+            except RuntimeError:  # the window was deleted during the drag
+                pass
+        self._drag_external = window
+        if window is not None:
+            window._show_drop_preview(*window._external_drop_target(global_pos))
+
+    def _update_tab_drag(self, source, global_pos):
+        kind, window = self._drag_destination(global_pos)
+        self._set_external_preview(window if kind == "window" else None, global_pos)
+        if kind != "here":
+            self._drag_ghost.hide()
+            self._hide_drop_preview()
+            if kind == "none":
+                self._float_ghost.hide()
+            else:
+                self._float_ghost.move(global_pos + QPoint(12, 16))
+                self._float_ghost.show()
+            return
+        self._float_ghost.hide()
+        pos = self.mapFromGlobal(global_pos)
         ghost = self._drag_ghost
         top_left = pos - self._drag_hotspot
         ghost.move(min(max(0, top_left.x()), max(0, self.width() - ghost.width())),
@@ -4195,10 +4263,7 @@ class EditorWindow(QMainWindow):
             bar_pos = bar.mapFrom(self, pos)
             slack = bar.height() // 2 if target is source else 0
             on_bar = -slack <= bar_pos.y() <= bar.height() + slack
-        index = bar.count()
-        if on_bar:
-            index = next((candidate for candidate in range(bar.count())
-                          if bar_pos.x() < bar.tabRect(candidate).center().x()), bar.count())
+        index = _insertion_index(bar, bar_pos.x()) if on_bar else bar.count()
         if target is source:
             current = source.indexOf(session)
             if not on_bar or index in (current, current + 1):
@@ -4215,6 +4280,40 @@ class EditorWindow(QMainWindow):
         document_top = bar.mapTo(frame, QPoint(0, bar.height())).y()
         return (frame.rect().contains(local) and local.y() >= document_top
                 and local.x() >= frame.width() - frame.width() // 3)
+
+    def _external_drop_target(self, global_pos):
+        """Pane and insertion index here for a tab dropped from another window.
+
+        Over a tab bar the tab goes to the pointed slot; anywhere else in the
+        window it goes to the end of the pane under the cursor, or of the
+        active pane when the cursor is outside both panes (menus, title bar).
+        """
+        pos = self.mapFromGlobal(global_pos)
+        tabs = self._tabs_at(pos) or self._target_tabs(None)
+        bar = tabs.tabBar()
+        index = tabs.count()
+        if tabs.isVisible() and bar.isVisible() and bar.count():
+            bar_pos = bar.mapFrom(self, pos)
+            if 0 <= bar_pos.y() <= bar.height():
+                index = _insertion_index(bar, bar_pos.x())
+        return tabs, index
+
+    def _show_drop_preview(self, tabs, index):
+        frame = self._pane_parts[tabs][0]
+        self._drop_overlay.setGeometry(QRect(frame.mapTo(self, QPoint(0, 0)), frame.size()))
+        self._drop_overlay.raise_()
+        self._drop_overlay.show()
+        marker_rect = self._insert_marker(tabs, index)
+        if marker_rect is None:
+            self._drop_marker.hide()
+        else:
+            self._drop_marker.setGeometry(marker_rect)
+            self._drop_marker.raise_()
+            self._drop_marker.show()
+
+    def _hide_drop_preview(self):
+        self._drop_overlay.hide()
+        self._drop_marker.hide()
 
     def _insert_marker(self, target, index):
         """Vertical bar in window coordinates where the tab would be inserted."""
@@ -4237,8 +4336,9 @@ class EditorWindow(QMainWindow):
         self._drag_start = None
         self._drag_pixmap = None
         self._drag_ghost.hide()
-        self._drop_overlay.hide()
-        self._drop_marker.hide()
+        self._float_ghost.hide()
+        self._hide_drop_preview()
+        self._set_external_preview(None, None)
 
     def changeEvent(self, event):
         if event.type() == QEvent.Type.ActivationChange:
@@ -5170,10 +5270,13 @@ class EditorWindow(QMainWindow):
         for signal, slot in self._session_connections.pop(session, ()):
             signal.disconnect(slot)
 
-    def _attach_session(self, session, document, label, tooltip="", tabs=None):
+    def _attach_session(self, session, document, label, tooltip="", tabs=None, index=None):
         tabs = self._target_tabs(tabs)
         self._connect_session(session, document)
-        index = tabs.addTab(session, label)
+        if index is None or index < 0 or index >= tabs.count():
+            index = tabs.addTab(session, label)
+        else:
+            index = tabs.insertTab(index, session, label)
         if tooltip:
             tabs.setTabToolTip(index, tooltip)
         tabs.setCurrentIndex(index)
@@ -5245,38 +5348,96 @@ class EditorWindow(QMainWindow):
     def _total_tab_count(self):
         return self.tabs.count() + self.split_tabs.count()
 
-    def detach_tab(self, index, tabs=None):
-        """Move a tab into its own independent window when more than one tab is open."""
-        tabs = self.tabs if tabs is None else tabs
-        if index < 0 or self._total_tab_count() <= 1:
-            return None
-        session = tabs.widget(index)
-        if session is None:
-            return None
-        document = self._document_of(session)
+    def _release_session(self, session, title):
+        """Take session out of this window for another window of the workspace.
+
+        Returns (document, label, tooltip), or None when the tab must stay:
+        a table cell is still being edited, or an edit or save is running.
+        The session keeps its reader, edit model and history; only its tab
+        and window signal connections move.
+        """
+        tabs = self.tabs_of(session)
+        document = self._document_of(session) if tabs is not None else None
         if document is None:
             return None
         if session.csv_view is not None and not session.csv_view.commit_editor():
             QMessageBox.warning(self, tr("표 편집"), tr("셀 편집을 완료한 뒤 다시 시도하세요."))
             return None
         if session.edit_saving or session.edit_replacing:
-            QMessageBox.warning(self, tr("새 창으로 열기"), tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
+            QMessageBox.warning(self, title, tr("진행 중인 편집 또는 저장이 끝난 뒤 다시 시도하세요."))
             return None
         if self._dragged_session is not None:
             self._clear_tab_drag()
         if session is self._startup_session:
             self._startup_session = None
+        index = tabs.indexOf(session)
         label, tooltip = tabs.tabText(index), tabs.tabToolTip(index)
         self._disconnect_session(session)
         tabs.removeTab(index)
         self._update_panes()
+        return document, label, tooltip
+
+    def detach_tab(self, index, tabs=None, global_pos=None):
+        """Move a tab into its own independent window when more than one tab is open.
+
+        With global_pos (a tab dropped outside every window) the new window
+        is placed so that its tab lies under that point.
+        """
+        tabs = self.tabs if tabs is None else tabs
+        if index < 0 or self._total_tab_count() <= 1:
+            return None
+        session = tabs.widget(index)
+        if session is None:
+            return None
+        hotspot = self._drag_hotspot
+        taken = self._release_session(session, tr("새 창으로 열기"))
+        if taken is None:
+            return None
         window = EditorWindow(self.workspace)
-        window._attach_session(session, document, label, tooltip, window.tabs)
+        size = self.normalGeometry().size() if self.isMaximized() else self.size()
+        if size.isValid():
+            window.resize(size)
+        window._attach_session(session, *taken, window.tabs)
         window.show()
-        window.raise_()
-        window.activateWindow()
+        if global_pos is not None:
+            window._place_tab_at(global_pos, hotspot)
+        bring_to_front(window)
         window._focus_session(session)
         return window
+
+    def _place_tab_at(self, global_pos, hotspot):
+        """Move this window so its first tab is under global_pos, keeping it on screen."""
+        bar = self.tabs.tabBar()
+        if bar.count():
+            tab = bar.mapToGlobal(bar.tabRect(0).topLeft() + hotspot)
+            self.move(self.pos() + (global_pos - tab))
+        screen = QGuiApplication.screenAt(global_pos) or self.screen()
+        area = screen.availableGeometry()
+        frame = self.frameGeometry()
+        # Keep the title bar reachable even when the drop was near a screen edge.
+        x = min(max(frame.x(), area.left() - frame.width() + 120), area.right() - 120)
+        y = min(max(frame.y(), area.top()), area.bottom() - 60)
+        self.move(self.pos() + QPoint(x - frame.x(), y - frame.y()))
+
+    def move_session_to_window(self, session, window, tabs=None, index=None):
+        """Move session's tab into another window of the same workspace.
+
+        The source window closes when this was its last tab. An untouched
+        launch tab in the target is replaced, like when a file opens there.
+        """
+        if window is self or window._closing or window.workspace is not self.workspace:
+            return False
+        taken = self._release_session(session, tr("탭 옮기기"))
+        if taken is None:
+            return False
+        window._attach_session(session, *taken, tabs, index=index)
+        if window._startup_session is not None:
+            window._replace_startup_document()
+        bring_to_front(window)
+        window._focus_session(session)
+        if self._total_tab_count() == 0:
+            QTimer.singleShot(0, self.close)
+        return True
 
     def close_tab(self, index, tabs=None):
         """Close a tab by index in tabs (the primary pane by default)."""

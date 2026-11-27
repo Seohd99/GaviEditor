@@ -1175,3 +1175,150 @@ def test_double_click_guards_cell_edit_and_active_save(tmp_path, monkeypatch):
     finally:
         for editor in list(window.workspace.windows) + [window]:
             _close_editor(editor)
+
+
+def _drag_tab(app, window, tabs, index, global_end, while_dragging=None):
+    """Press a tab, move to global_end (outside the window is fine) and release."""
+    bar = tabs.tabBar()
+    start = bar.tabRect(index).center()
+    end = bar.mapFromGlobal(global_end)
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, start)
+    QTest.mouseMove(bar, end)
+    seen = while_dragging() if while_dragging is not None else None
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, end)
+    app.processEvents()
+    return seen
+
+
+def _sessions_of(tabs):
+    return [tabs.widget(i) for i in range(tabs.count())]
+
+
+def _live_windows(window):
+    return [w for w in window.workspace.windows if not w._closing]
+
+
+def _side_by_side_editors(monkeypatch):
+    """Two windows of one workspace inside the 800x600 offscreen screen."""
+    from gavi_desktop import app as app_module
+    from gavi_desktop import fallback
+
+    monkeypatch.setattr(app_module, "file_reader", lambda path, monitor=None: fallback.FileReader(path))
+    app = QApplication.instance() or QApplication([])
+    left = EditorWindow()
+    right = EditorWindow(left.workspace)
+    left.setGeometry(0, 30, 380, 300)
+    right.setGeometry(410, 30, 380, 300)
+    left.show()
+    right.show()
+    app.processEvents()
+    return app, left, right
+
+
+def test_dropping_a_tab_outside_every_window_opens_it_in_a_new_window(tmp_path, monkeypatch):
+    app, window, other = _side_by_side_editors(monkeypatch)
+    _close_editor(other)
+    try:
+        paths = []
+        for name in ("first", "second"):
+            path = tmp_path / f"{name}.txt"
+            path.write_bytes(f"{name}\n".encode())
+            paths.append(path)
+        first = _open_in(app, window, paths[0], window.tabs)
+        frame = window.frameGeometry()
+
+        # The only tab cannot leave its window: nothing previews and nothing opens.
+        far = QPoint(600, 450)
+        floating = _drag_tab(app, window, window.tabs, 0, far, lambda: window._float_ghost.isVisible())
+        assert not floating and _live_windows(window) == [window]
+
+        second = _open_in(app, window, paths[1], window.tabs)
+        readers = (second.reader, second.generation)
+        # Just past the frame edge still cancels.
+        near = QPoint(frame.right() + EditorWindow.DETACH_MARGIN - 4, frame.center().y())
+        _drag_tab(app, window, window.tabs, 1, near)
+        assert _sessions_of(window.tabs) == [first, second]
+        assert _live_windows(window) == [window]
+
+        def dragging_outside():
+            return (window._float_ghost.isVisible(), window._drag_ghost.isVisible(),
+                    window._drop_overlay.isVisible())
+
+        seen = _drag_tab(app, window, window.tabs, 1, far, dragging_outside)
+        assert seen == (True, False, False)
+        assert not window._float_ghost.isVisible()
+        detached = next(w for w in _live_windows(window) if w is not window)
+        assert _sessions_of(window.tabs) == [first]
+        assert _sessions_of(detached.tabs) == [second]
+        assert (second.reader, second.generation) == readers
+        assert detached.size() == window.size()
+        # The moved tab lands under the drop point (the grab point inside the tab).
+        bar = detached.tabs.tabBar()
+        landed = bar.mapToGlobal(bar.tabRect(0).topLeft() + window._drag_hotspot)
+        assert (landed - far).manhattanLength() <= 2
+    finally:
+        for editor in list(window.workspace.windows) + [window]:
+            _close_editor(editor)
+
+
+def test_dropping_a_tab_on_another_window_moves_it_there(tmp_path, monkeypatch):
+    app, left, right = _side_by_side_editors(monkeypatch)
+    try:
+        paths = {}
+        for name in ("a1", "a2", "b1"):
+            paths[name] = tmp_path / f"{name}.txt"
+            paths[name].write_bytes(f"{name}\n".encode())
+        a1 = _open_in(app, left, paths["a1"], left.tabs)
+        a2 = _open_in(app, left, paths["a2"], left.tabs)
+        b1 = _open_in(app, right, paths["b1"], right.tabs)
+        readers = (a2.reader, a2.generation)
+        right_bar = right.tabs.tabBar()
+        before_b1 = right_bar.mapToGlobal(QPoint(right_bar.tabRect(0).left() + 2, right_bar.height() // 2))
+
+        def previewing():
+            marker = right._drop_marker
+            return (right._drop_overlay.isVisible(), marker.isVisible(),
+                    marker.geometry().x() <= right_bar.mapTo(right, right_bar.tabRect(0).topLeft()).x(),
+                    left._float_ghost.isVisible(), left._drag_ghost.isVisible())
+
+        seen = _drag_tab(app, left, left.tabs, 1, before_b1, previewing)
+        assert seen == (True, True, True, True, False)
+        assert not right._drop_overlay.isVisible() and not right._drop_marker.isVisible()
+        assert _sessions_of(left.tabs) == [a1]
+        assert _sessions_of(right.tabs) == [a2, b1]
+        assert right.tabs.currentWidget() is a2 and right.tabs.tabToolTip(0) == str(paths["a2"].resolve())
+        assert (a2.reader, a2.generation) == readers
+
+        # The last tab may leave too; its empty window closes.
+        document_area = right.mapToGlobal(right.rect().center())
+        _drag_tab(app, left, left.tabs, 0, document_area)
+        wait_for(app, lambda: left._closing)
+        assert _sessions_of(right.tabs) == [a2, b1, a1]
+        assert right.workspace.request_target() is right
+
+        # Signals follow the moved session to its new window.
+        a1.open_failed.emit()
+        app.processEvents()
+        assert _sessions_of(right.tabs) == [a2, b1]
+    finally:
+        for editor in list(left.workspace.windows) + [left, right]:
+            _close_editor(editor)
+
+
+def test_moving_a_tab_replaces_the_untouched_launch_tab_of_the_target(tmp_path, monkeypatch):
+    app, left, right = _side_by_side_editors(monkeypatch)
+    try:
+        paths = [tmp_path / "a1.txt", tmp_path / "a2.txt"]
+        for path in paths:
+            path.write_bytes(path.stem.encode() + b"\n")
+        _open_in(app, left, paths[0], left.tabs)
+        a2 = _open_in(app, left, paths[1], left.tabs)
+        right.open_startup_document()
+        launch = right._startup_session
+        wait_for(app, lambda: not launch.edit_pending)
+        _drag_tab(app, left, left.tabs, 1, right.mapToGlobal(right.rect().center()))
+        wait_for(app, lambda: _sessions_of(right.tabs) == [a2])
+        assert right._startup_session is None
+    finally:
+        for editor in list(left.workspace.windows) + [left, right]:
+            _close_editor(editor)

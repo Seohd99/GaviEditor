@@ -2080,3 +2080,44 @@ def test_double_click_detaches_unsaved_new_document_and_rebinds_window_signals(t
                 pane.pool.shutdown(wait=True)
                 if pane.edit_controller is not None:
                     pane.edit_controller.wait()
+
+
+def test_moving_an_edited_tab_to_another_window_keeps_changes_and_undo(monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    app = QApplication.instance() or QApplication([])
+    left = EditorWindow()
+    right = EditorWindow(left.workspace)
+    left.show()
+    right.show()
+    try:
+        left.new_document()
+        stays = left.tabs.currentWidget()
+        left.new_document()
+        pane = left.tabs.currentWidget()
+        wait_for(app, lambda: stays.edit_pending == 0 and pane.edit_pending == 0 and pane.edit_canvas.isEnabled())
+        QTest.keyClicks(pane.edit_canvas, "abc")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        assert left.move_session_to_window(pane, right)
+        assert [left.tabs.widget(i) for i in range(left.tabs.count())] == [stays]
+        assert right.tabs.currentWidget() is pane and pane.edit_dirty
+        assert right.tabs.tabText(0).endswith(" *")
+        # The undo history came along: undoing in the new window reaches the unmodified state.
+        for _ in range(5):
+            if not pane.edit_dirty:
+                break
+            right._edit_current("undo")
+            wait_for(app, lambda: pane.edit_pending == 0)
+        assert not pane.edit_dirty and not right.tabs.tabText(0).endswith(" *")
+        # Modification signals now update the new window's tab.
+        QTest.keyClicks(pane.edit_canvas, "Z")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty)
+        assert right.tabs.tabText(0).endswith(" *")
+    finally:
+        monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+        for window in (left, right):
+            window.close()
+            window._registration_pool.shutdown(wait=True)
+            for retired in window._retired:
+                retired.pool.shutdown(wait=True)
+                if retired.edit_controller is not None:
+                    retired.edit_controller.wait()

@@ -233,6 +233,7 @@ EN = {
     "이미 존재하는 파일을 덮어쓰시겠습니까?\n{path}": "The file already exists. Overwrite it?\n{path}",
     "문서 닫기": "Close Document",
     "새 창으로 열기": "Open in New Window",
+    "탭 옮기기": "Move Tab",
     "변경 내용을 저장하시겠습니까?": "Save changes?",
     "설정 파일에 저장하지 못했습니다.\n{path}": "Could not save the settings file.\n{path}",
     "표 보기": "Table View",
