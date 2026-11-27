@@ -2129,6 +2129,7 @@ class Window(QMainWindow):
         model.request_edit.connect(self._csv_request_edit)
         model.error.connect(lambda message: QMessageBox.warning(self, tr("표 오류"), message))
         view.copy_error.connect(lambda message: QMessageBox.warning(self, tr("복사 오류"), message))
+        view.paste_error.connect(lambda message: QMessageBox.warning(self, tr("붙여넣기 오류"), message))
         self.csv_model, self.csv_view = model, view
         self.edit_canvas.hide()
         view.show()

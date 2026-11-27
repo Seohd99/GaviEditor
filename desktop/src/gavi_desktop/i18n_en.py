@@ -304,6 +304,16 @@ EN = {
     "복사할 범위가 너무 큽니다.": "The range to copy is too large.",
     "셀을 불러온 후 다시 복사하세요.": "Copy again after the cells have loaded.",
     "복사할 내용이 너무 큽니다.": "The content to copy is too large.",
+    "붙여넣기 오류": "Paste Error",
+    "여러 셀을 선택한 상태에서는 붙여넣을 수 없습니다. 셀 하나를 선택하세요.":
+        "Cannot paste while several cells are selected. Select a single cell.",
+    "여러 셀이나 여러 줄은 붙여넣을 수 없습니다.": "Cannot paste several cells or multiple lines.",
+    "붙여넣을 내용이 너무 큽니다.": "The content to paste is too large.",
+    "셀을 불러온 후 다시 붙여넣으세요.": "Paste again after the cell has loaded.",
+    "이전 셀 수정을 적용하는 중입니다. 잠시 후 다시 붙여넣으세요.":
+        "The previous cell change is still being applied. Paste again in a moment.",
+    "셀에 잘못된 UTF-8이 있어 붙여넣을 수 없습니다.": "Cannot paste into a cell that contains invalid UTF-8.",
+    "이 셀에는 붙여넣을 수 없습니다.": "Cannot paste into this cell.",
     "UTF-8이 아닌 인코딩이 감지되었거나 인코딩을 판별할 수 없어 편집을 열지 않았습니다.":
         "Editing was not started because a non-UTF-8 encoding was detected or the encoding could not be determined.",
     "UTF-8과 한국어 인코딩이 모두 가능한 표본이라 편집을 열지 않았습니다.":

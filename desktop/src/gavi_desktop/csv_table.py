@@ -135,6 +135,22 @@ class CsvTableModel(QAbstractTableModel):
             raise ValueError(tr("셀에 잘못된 UTF-8이 있어 내용을 정확하게 복사할 수 없습니다."))
         return field.value
 
+    def paste_value(self, index, text):
+        """Replace one loaded cell like an in-place edit; return an error or None."""
+        row, column = index.row(), index.column()
+        record = self.cache.get(row)
+        if record is None or row in self.stale:
+            self._request(row)
+            return tr("셀을 불러온 후 다시 붙여넣으세요.")
+        if self.editing:
+            return tr("이전 셀 수정을 적용하는 중입니다. 잠시 후 다시 붙여넣으세요.")
+        if column < len(record.fields) and not record.fields[column].valid_utf8:
+            return tr("셀에 잘못된 UTF-8이 있어 붙여넣을 수 없습니다.")
+        if not self.flags(index) & Qt.ItemFlag.ItemIsEditable:
+            return tr("이 셀에는 붙여넣을 수 없습니다.")
+        self.setData(index, text)  # an unchanged value is a no-op
+        return None
+
     def setData(self, index, value, role=Qt.ItemDataRole.EditRole):
         if (role != Qt.ItemDataRole.EditRole or not index.isValid() or self.editing or
                 self.revision is None or not (self.flags(index) & Qt.ItemFlag.ItemIsEditable)):
@@ -328,6 +344,7 @@ class CsvTableModel(QAbstractTableModel):
 
 class CsvTableView(QTableView):
     copy_error = Signal(str)
+    paste_error = Signal(str)
     painted = Signal()
 
     def __init__(self, parent=None):
@@ -422,7 +439,37 @@ class CsvTableView(QTableView):
         delegate.closeEditor.emit(editor, QAbstractItemDelegate.EndEditHint.NoHint)
         return True
 
+    def paste(self):
+        """Paste clipboard text into one cell; ranges and blocks are rejected."""
+        model = self.model()
+        if model is None:
+            return
+        selected = self.selectionModel().selectedIndexes()
+        if len(selected) > 1:
+            self.paste_error.emit(tr("여러 셀을 선택한 상태에서는 붙여넣을 수 없습니다. 셀 하나를 선택하세요."))
+            return
+        index = selected[0] if selected else self.currentIndex()
+        text = QApplication.clipboard().text()
+        if not index.isValid() or not text:
+            return
+        # Spreadsheets end a copied cell with one line break.
+        text = text.removesuffix("\n").removesuffix("\r")
+        # A remaining tab or line break may be a cell block; refuse to guess.
+        if any(character in text for character in "\t\r\n"):
+            self.paste_error.emit(tr("여러 셀이나 여러 줄은 붙여넣을 수 없습니다."))
+            return
+        if len(text) > MAX_RECORD:
+            self.paste_error.emit(tr("붙여넣을 내용이 너무 큽니다."))
+            return
+        message = model.paste_value(index, text)
+        if message:
+            self.paste_error.emit(message)
+
     def keyPressEvent(self, event):
+        if event.matches(QKeySequence.StandardKey.Paste):
+            self.paste()
+            event.accept()
+            return
         if event.matches(QKeySequence.StandardKey.Copy):
             ranges = self.selectionModel().selection()
             cells = sum(item.width() * item.height() for item in ranges)

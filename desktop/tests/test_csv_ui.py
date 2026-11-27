@@ -234,6 +234,47 @@ def test_csv_table_edits_shared_document_and_undo(tmp_path, monkeypatch):
         close(window)
 
 
+def test_ctrl_v_pastes_one_cell_through_shared_edit_history(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args))
+    path = tmp_path / "paste.csv"
+    original = b'head,value\r\n"a,b","old\r\nvalue"\nlast,field\n'
+    path.write_bytes(original)
+    app = QApplication.instance() or QApplication([])
+    window = EditorWindow()
+    window.show()
+    window.activateWindow()
+    try:
+        window.open_file(path)
+        wait_for(app, lambda: window.tabs.count() == 1 and window.tabs.currentWidget().first_page)
+        pane = window.tabs.currentWidget()
+        pane.start_csv(b",")
+        wait_for(app, lambda: pane.csv_model is not None and pane.csv_model.rowCount() == 2)
+        model, view = pane.csv_model, pane.csv_view
+        select = QItemSelectionModel.SelectionFlag.ClearAndSelect
+        QApplication.clipboard().setText('new,"quoted"\r\n')
+        view.selectionModel().setCurrentIndex(model.index(0, 1), select)
+        QTest.keyClick(view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty and
+                 model.data(model.index(0, 1)) == 'new,"quoted"')
+        # A two-row block is rejected instead of becoming one multi-line cell.
+        QApplication.clipboard().setText("x\ny")
+        view.selectionModel().setCurrentIndex(model.index(1, 1), select)
+        QTest.keyClick(view, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+        assert len(warnings) == 1 and "여러 줄" in warnings[0][2] and pane.edit_pending == 0
+        assert path.read_bytes() == original
+        assert window.save_current()
+        wait_for(app, lambda: pane.edit_pending == 0 and not pane.edit_dirty)
+        assert path.read_bytes() == b'head,value\r\n"a,b","new,""quoted"""\nlast,field\n'
+        window._edit_current("undo")
+        wait_for(app, lambda: pane.edit_pending == 0 and pane.edit_dirty and
+                 model.rowCount() == 2 and model.data(model.index(0, 1)) == "old\r\nvalue")
+    finally:
+        close(window)
+
+
 def test_cp949_csv_cell_edit_saves_in_original_encoding(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "gavi_core", core)
     monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Discard)
