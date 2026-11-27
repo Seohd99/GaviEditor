@@ -7,6 +7,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -201,10 +202,94 @@ pub struct EditDocument {
     revision: u64,
     next_revision: u64,
     saved_revision: u64,
+    /// After a save written by this document: (original start, length,
+    /// offset in the saved file) of every original piece, by start. Once the
+    /// save has replaced the original at its path, a backup refers to the
+    /// saved file through this map instead.
+    saved_map: Option<Vec<(u64, u64, u64)>>,
+    /// Original ranges a backup copied into the added file because no file
+    /// on disk holds them any more: (original start, length, added start).
+    copied: Vec<(u64, u64, u64)>,
+}
+
+/// A file on disk whose bytes the original pieces of a backup refer to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupBase {
+    pub path: PathBuf,
+    pub size: u64,
+    pub modified_ns: Option<u64>,
+    pub identity: Option<(u64, u64)>,
+}
+
+/// The document as pieces of the base (false) or of the added file (true),
+/// without copying either: the added file only grows, so the bytes up to
+/// added_len stay valid while editing continues.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupState {
+    pub base: Option<BackupBase>,
+    pub pieces: Vec<(bool, u64, u64)>,
+    pub added_path: PathBuf,
+    pub added_len: u64,
+    pub revision: u64,
+    pub len: u64,
+}
+
+fn modified_ns(time: Option<SystemTime>) -> Option<u64> {
+    time.and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
+}
+
+/// True when path still holds the file described by fingerprint and identity.
+fn on_disk(
+    path: &Path,
+    fingerprint: &Fingerprint,
+    identity: Option<(u64, u64)>,
+) -> io::Result<bool> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(fingerprint.matches(&file.metadata()?)
+        && (identity.is_none() || crate::file_identity::identity(&file)? == identity))
+}
+
+/// Split the original range [start, start + len) by a map of disjoint
+/// (original start, length, target) entries sorted by start into
+/// (target or None when unmapped, original start, length) segments.
+fn split_by_map(map: &[(u64, u64, u64)], start: u64, len: u64) -> Vec<(Option<u64>, u64, u64)> {
+    let end = start + len;
+    let mut segments = Vec::new();
+    let mut cursor = start;
+    let mut index = map.partition_point(|&(from, length, _)| from + length <= start);
+    while cursor < end {
+        match map.get(index) {
+            Some(&(from, length, target)) if from < end => {
+                if from > cursor {
+                    segments.push((None, cursor, from - cursor));
+                    cursor = from;
+                }
+                let stop = (from + length).min(end);
+                segments.push((Some(target + (cursor - from)), cursor, stop - cursor));
+                cursor = stop;
+                index += 1;
+            }
+            _ => {
+                segments.push((None, cursor, end - cursor));
+                cursor = end;
+            }
+        }
+    }
+    segments
 }
 
 impl EditDocument {
     pub fn open(path: Option<&Path>) -> io::Result<Self> {
+        Self::open_in(path, None)
+    }
+
+    /// Open like open(), creating the added file in scratch_dir (default: the temp directory).
+    pub fn open_in(path: Option<&Path>, scratch_dir: Option<&Path>) -> io::Result<Self> {
         let original = if let Some(path) = path {
             let path = std::fs::canonicalize(path)?;
             let file = File::open(&path)?;
@@ -239,13 +324,260 @@ impl EditDocument {
             current_path,
             current_fingerprint,
             current_identity,
-            added: Scratch::new()?,
+            added: match scratch_dir {
+                Some(directory) => Scratch::in_directory(directory)?,
+                None => Scratch::new()?,
+            },
             tree: PieceTree::new(size),
             undo: Vec::new(),
             redo: Vec::new(),
             revision: 0,
             next_revision: 1,
             saved_revision: 0,
+            saved_map: None,
+            copied: Vec::new(),
+        })
+    }
+
+    pub fn scratch_path(&self) -> &Path {
+        &self.added.path
+    }
+
+    /// Keep the added file when this document is dropped, so a backup that
+    /// refers to it stays usable; false deletes it again on drop.
+    pub fn keep_scratch(&mut self, keep: bool) {
+        self.added.remove_on_drop = !keep;
+    }
+
+    fn original_map(&self) -> io::Result<Vec<(u64, u64, u64)>> {
+        let mut map = Vec::new();
+        let mut offset = 0;
+        self.tree
+            .visit(0, self.len(), |piece| {
+                if piece.source == Source::Original {
+                    map.push((piece.start, piece.len, offset));
+                }
+                offset += piece.len;
+            })
+            .map_err(io::Error::other)?;
+        map.sort_unstable_by_key(|entry| entry.0);
+        Ok(map)
+    }
+
+    /// Describe the document for a crash backup; see BackupState.
+    ///
+    /// Original pieces refer to the original file while it is still on disk,
+    /// otherwise to the last file saved by this document. Original bytes that
+    /// no file on disk holds (for example a deletion undone after saving) are
+    /// appended to the added file once, at most copy_limit bytes per call.
+    /// The added file is flushed to disk before returning.
+    pub fn backup_state(&mut self, copy_limit: u64) -> io::Result<BackupState> {
+        let mut pieces = Vec::new();
+        self.tree
+            .visit(0, self.len(), |piece| pieces.push(piece))
+            .map_err(io::Error::other)?;
+        let mut saved = None;
+        if let (Some(_), Some(path), Some(fingerprint)) = (
+            &self.saved_map,
+            &self.current_path,
+            &self.current_fingerprint,
+        ) {
+            if on_disk(path, fingerprint, self.current_identity)? {
+                saved = Some(BackupBase {
+                    path: path.clone(),
+                    size: fingerprint.size,
+                    modified_ns: modified_ns(fingerprint.modified),
+                    identity: self.current_identity,
+                });
+            }
+        }
+        let mut original_base = None;
+        if saved.is_none() {
+            if let Some(reader) = &self.original {
+                let identity = {
+                    let file = reader
+                        .file
+                        .lock()
+                        .map_err(|_| io::Error::other("file lock poisoned"))?;
+                    crate::file_identity::identity(&file)?
+                };
+                if on_disk(&reader.path, &reader.fingerprint, identity)? {
+                    original_base = Some(BackupBase {
+                        path: reader.path.clone(),
+                        size: reader.fingerprint.size,
+                        modified_ns: modified_ns(reader.fingerprint.modified),
+                        identity,
+                    });
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(pieces.len());
+        let mut copied_bytes = 0;
+        for piece in pieces {
+            match piece.source {
+                Source::Added => out.push((true, piece.start, piece.len)),
+                Source::Original if original_base.is_some() => {
+                    out.push((false, piece.start, piece.len))
+                }
+                Source::Original => {
+                    let segments = match (&saved, &self.saved_map) {
+                        (Some(_), Some(map)) => split_by_map(map, piece.start, piece.len),
+                        _ => vec![(None, piece.start, piece.len)],
+                    };
+                    for (target, start, len) in segments {
+                        match target {
+                            Some(target) => out.push((false, target, len)),
+                            None => self.copy_original(
+                                start,
+                                len,
+                                copy_limit,
+                                &mut copied_bytes,
+                                &mut out,
+                            )?,
+                        }
+                    }
+                }
+            }
+        }
+        let added_len = self.added.file().seek(SeekFrom::End(0))?;
+        self.added.file().sync_data()?;
+        Ok(BackupState {
+            base: saved.or(original_base),
+            pieces: out,
+            added_path: self.added.path.clone(),
+            added_len,
+            revision: self.revision,
+            len: self.len(),
+        })
+    }
+
+    fn copy_original(
+        &mut self,
+        start: u64,
+        len: u64,
+        limit: u64,
+        copied_bytes: &mut u64,
+        out: &mut Vec<(bool, u64, u64)>,
+    ) -> io::Result<()> {
+        for (target, from, count) in split_by_map(&self.copied, start, len) {
+            if let Some(target) = target {
+                out.push((true, target, count));
+                continue;
+            }
+            *copied_bytes = copied_bytes
+                .checked_add(count)
+                .filter(|total| *total <= limit)
+                .ok_or_else(|| io::Error::other("backup copy limit exceeded"))?;
+            let added_start = self.added.file().seek(SeekFrom::End(0))?;
+            let mut done = 0;
+            while done < count {
+                let amount = (count - done).min(MAX_READ as u64) as usize;
+                let bytes = self
+                    .original
+                    .as_ref()
+                    .ok_or_else(|| io::Error::other("missing original"))?
+                    .read_at(from + done, amount)?;
+                if bytes.len() != amount {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "original read truncated",
+                    ));
+                }
+                self.added.file().write_all(&bytes)?;
+                done += amount as u64;
+            }
+            let index = self.copied.partition_point(|&(begin, _, _)| begin < from);
+            self.copied.insert(index, (from, count, added_start));
+            out.push((true, added_start, count));
+        }
+        Ok(())
+    }
+
+    /// Rebuild a document from a backup: base must still match exactly and
+    /// the added file must hold at least added_len bytes (later, unreferenced
+    /// bytes are cut off). The result has no undo history and is modified.
+    /// With track_base, saving to the base path replaces it like an edit
+    /// opened from that file.
+    pub fn restore(
+        base: Option<&BackupBase>,
+        track_base: bool,
+        added_path: &Path,
+        added_len: u64,
+        pieces: &[(bool, u64, u64)],
+    ) -> io::Result<Self> {
+        let mut identity = None;
+        let original = match base {
+            Some(base) => {
+                let file = File::open(&base.path)?;
+                let metadata = file.metadata()?;
+                identity = crate::file_identity::identity(&file)?;
+                if metadata.len() != base.size
+                    || modified_ns(metadata.modified().ok()) != base.modified_ns
+                    || (base.identity.is_some() && identity != base.identity)
+                {
+                    return Err(io::Error::other("backup base changed"));
+                }
+                Some(Reader {
+                    path: std::fs::canonicalize(&base.path)?,
+                    file: Mutex::new(file),
+                    fingerprint: Fingerprint::from_metadata(&metadata),
+                    index: Mutex::new(IndexState::default()),
+                    cancel: AtomicBool::new(false),
+                })
+            }
+            None => None,
+        };
+        let file = OpenOptions::new().read(true).write(true).open(added_path)?;
+        if file.metadata()?.len() < added_len {
+            return Err(io::Error::other("backup added file truncated"));
+        }
+        file.set_len(added_len)?;
+        let base_size = original
+            .as_ref()
+            .map_or(0, |reader| reader.fingerprint.size);
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid backup piece");
+        let mut tree = PieceTree::new(0);
+        for &(added, start, len) in pieces {
+            let end = start.checked_add(len).ok_or_else(invalid)?;
+            let limit = if added { added_len } else { base_size };
+            if len == 0 || end > limit || (!added && original.is_none()) {
+                return Err(invalid());
+            }
+            let source = if added {
+                Source::Added
+            } else {
+                Source::Original
+            };
+            tree.insert(tree.len(), Piece { source, start, len })
+                .map_err(io::Error::other)?;
+        }
+        let tracked = track_base && original.is_some();
+        Ok(Self {
+            current_path: if tracked {
+                original.as_ref().map(|reader| reader.path.clone())
+            } else {
+                None
+            },
+            current_fingerprint: if tracked {
+                original.as_ref().map(|reader| reader.fingerprint.clone())
+            } else {
+                None
+            },
+            current_identity: if tracked { identity } else { None },
+            original,
+            added: Scratch {
+                file: Some(file),
+                path: added_path.to_path_buf(),
+                remove_on_drop: true,
+            },
+            tree,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            revision: 1,
+            next_revision: 2,
+            saved_revision: 0,
+            saved_map: None,
+            copied: Vec::new(),
         })
     }
 
@@ -751,6 +1083,8 @@ impl EditDocument {
         self.current_fingerprint = Some(fingerprint);
         self.current_identity = identity;
         self.saved_revision = self.revision;
+        // The saved file now holds the document: backups refer to it from here on.
+        self.saved_map = self.original_map().ok();
         let warning = if current || overwrite.is_some() {
             None
         } else {
@@ -1319,5 +1653,177 @@ mod tests {
             .save_with_validation(&source.path, true, |_, _| true)
             .unwrap();
         assert_eq!(std::fs::read(&source.path).unwrap(), original);
+    }
+
+    fn backup_dir(tag: &str) -> PathBuf {
+        let sequence = SCRATCH_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let directory = std::env::temp_dir().join(format!(
+            "gavi-backup-test-{}-{tag}-{sequence}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        directory
+    }
+
+    fn whole(document: &mut EditDocument) -> Vec<u8> {
+        let len = document.len() as usize;
+        document.read(0, len).unwrap()
+    }
+
+    fn restored(state: &BackupState, track_base: bool) -> io::Result<EditDocument> {
+        EditDocument::restore(
+            state.base.as_ref(),
+            track_base,
+            &state.added_path,
+            state.added_len,
+            &state.pieces,
+        )
+    }
+
+    #[test]
+    fn backup_of_unsaved_edits_refers_to_the_original_and_restores() {
+        let mut source = Scratch::new().unwrap();
+        source.file().write_all(b"hello world").unwrap();
+        let directory = backup_dir("original");
+        let mut document = EditDocument::open_in(Some(&source.path), Some(&directory)).unwrap();
+        assert!(document.scratch_path().starts_with(&directory));
+        document.replace(5, 6, b", gavi").unwrap();
+        let state = document.backup_state(0).unwrap();
+        let base = state.base.clone().unwrap();
+        assert_eq!(base.path, std::fs::canonicalize(&source.path).unwrap());
+        assert_eq!(base.size, 11);
+        assert!(state.pieces.contains(&(false, 0, 5)));
+        assert_eq!((state.len, state.revision), (11, document.revision()));
+        document.keep_scratch(true);
+        drop(document);
+        assert!(state.added_path.exists());
+
+        let mut back = restored(&state, true).unwrap();
+        assert_eq!(whole(&mut back), b"hello, gavi");
+        assert!(back.modified());
+        assert!(!back.undo().unwrap());
+        // A tracked base saves back to its own path like an edit opened from it.
+        back.save(&source.path, |_, _| true).unwrap();
+        assert_eq!(std::fs::read(&source.path).unwrap(), b"hello, gavi");
+        drop(back);
+        assert!(!state.added_path.exists());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn backup_after_saving_refers_to_the_saved_file_and_copies_undone_original_bytes_once() {
+        let mut source = Scratch::new().unwrap();
+        source.file().write_all(b"0123456789").unwrap();
+        let directory = backup_dir("saved");
+        let mut document = EditDocument::open_in(Some(&source.path), Some(&directory)).unwrap();
+        document.replace(2, 3, b"").unwrap();
+        document.save(&source.path, |_, _| true).unwrap();
+        // The original bytes now live only behind the document's open handle.
+        document.replace(0, 0, b"X").unwrap();
+        let state = document.backup_state(0).unwrap();
+        assert_eq!(state.base.as_ref().unwrap().size, 7);
+        let mut back = restored(&state, true).unwrap();
+        assert_eq!(whole(&mut back), b"X0156789");
+        back.keep_scratch(true);
+        drop(back);
+
+        // Undoing past the save brings back bytes no file on disk holds.
+        assert!(document.undo().unwrap());
+        assert!(document.undo().unwrap());
+        assert_eq!(whole(&mut document), b"0123456789");
+        let before = document.backup_state(10).unwrap().added_len;
+        assert!(document.backup_state(10).is_ok());
+        assert_eq!(document.backup_state(10).unwrap().added_len, before);
+        let mut fresh = EditDocument::open_in(Some(&source.path), Some(&directory)).unwrap();
+        fresh.replace(0, 7, b"").unwrap();
+        assert!(fresh.backup_state(0).is_ok());
+        let state = document.backup_state(0).unwrap();
+        assert!(state.pieces.iter().any(|piece| piece.0));
+        let mut back = restored(&state, true).unwrap();
+        assert_eq!(whole(&mut back), b"0123456789");
+        back.keep_scratch(true);
+        drop(back);
+        drop(fresh);
+        drop(document);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn backup_copy_limit_applies_to_bytes_not_yet_copied() {
+        let mut source = Scratch::new().unwrap();
+        source.file().write_all(b"abcdef").unwrap();
+        let directory = backup_dir("limit");
+        let mut document = EditDocument::open_in(Some(&source.path), Some(&directory)).unwrap();
+        document.replace(0, 3, b"").unwrap();
+        document.save(&source.path, |_, _| true).unwrap();
+        assert!(document.undo().unwrap());
+        assert!(document.backup_state(2).is_err());
+        let state = document.backup_state(3).unwrap();
+        assert!(document.backup_state(0).is_ok());
+        let mut back = restored(&state, true).unwrap();
+        assert_eq!(whole(&mut back), b"abcdef");
+        back.keep_scratch(true);
+        drop(back);
+        drop(document);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn backup_of_a_new_document_has_no_base() {
+        let directory = backup_dir("new");
+        let mut document = EditDocument::open_in(None, Some(&directory)).unwrap();
+        document.replace(0, 0, b"draft").unwrap();
+        let state = document.backup_state(0).unwrap();
+        assert!(state.base.is_none());
+        document.keep_scratch(true);
+        drop(document);
+        let mut back = restored(&state, true).unwrap();
+        assert_eq!(whole(&mut back), b"draft");
+        drop(back);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn restore_rejects_changed_base_and_invalid_backups_and_trims_later_bytes() {
+        let mut source = Scratch::new().unwrap();
+        source.file().write_all(b"abc").unwrap();
+        let directory = backup_dir("reject");
+        let mut document = EditDocument::open_in(Some(&source.path), Some(&directory)).unwrap();
+        document.replace(3, 0, b"d").unwrap();
+        let state = document.backup_state(0).unwrap();
+        // Edits after the backup only append to the added file.
+        document.replace(4, 0, b"later").unwrap();
+        document.keep_scratch(true);
+        drop(document);
+
+        let mut beyond = state.clone();
+        beyond.pieces.push((true, state.added_len, 1));
+        assert_eq!(
+            restored(&beyond, true).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut longer = state.clone();
+        longer.added_len += 100;
+        assert!(restored(&longer, true).is_err());
+        let mut baseless = state.clone();
+        baseless.base = None;
+        assert_eq!(
+            restored(&baseless, true).err().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let mut back = restored(&state, true).unwrap();
+        assert_eq!(whole(&mut back), b"abcd");
+        assert_eq!(
+            std::fs::metadata(&state.added_path).unwrap().len(),
+            state.added_len
+        );
+        back.keep_scratch(true);
+        drop(back);
+
+        source.file().write_all(b"!").unwrap();
+        let error = restored(&state, true).err().unwrap();
+        assert_eq!(error.to_string(), "backup base changed");
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

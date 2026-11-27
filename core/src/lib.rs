@@ -617,10 +617,95 @@ impl OverwriteTarget {
 #[pymethods]
 impl EditableDocument {
     #[new]
-    #[pyo3(signature = (path=None))]
-    fn new(path: Option<PathBuf>) -> PyResult<Self> {
+    #[pyo3(signature = (path=None, scratch_dir=None))]
+    fn new(path: Option<PathBuf>, scratch_dir: Option<PathBuf>) -> PyResult<Self> {
         Ok(Self {
-            inner: Mutex::new(edit_document::EditDocument::open(path.as_deref())?),
+            inner: Mutex::new(edit_document::EditDocument::open_in(
+                path.as_deref(),
+                scratch_dir.as_deref(),
+            )?),
+        })
+    }
+
+    /// Rebuild a document from backup_state() output; see EditDocument::restore.
+    /// base is (path, size, modified_ns, identity) or None for a new document.
+    #[staticmethod]
+    #[pyo3(signature = (added_path, added_len, pieces, base=None, track_base=false))]
+    #[allow(clippy::type_complexity)]
+    fn restore(
+        py: Python<'_>,
+        added_path: PathBuf,
+        added_len: u64,
+        pieces: Vec<(bool, u64, u64)>,
+        base: Option<(PathBuf, u64, Option<u64>, Option<(u64, u64)>)>,
+        track_base: bool,
+    ) -> PyResult<Self> {
+        let base = base.map(
+            |(path, size, modified_ns, identity)| edit_document::BackupBase {
+                path,
+                size,
+                modified_ns,
+                identity,
+            },
+        );
+        let document = py.allow_threads(|| {
+            edit_document::EditDocument::restore(
+                base.as_ref(),
+                track_base,
+                &added_path,
+                added_len,
+                &pieces,
+            )
+        })?;
+        Ok(Self {
+            inner: Mutex::new(document),
+        })
+    }
+
+    /// Describe the document for a crash backup without copying it.
+    fn backup_state<'py>(&self, py: Python<'py>, copy_limit: u64) -> PyResult<Bound<'py, PyDict>> {
+        let state = py.allow_threads(|| -> PyResult<edit_document::BackupState> {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .backup_state(copy_limit)?)
+        })?;
+        let result = PyDict::new_bound(py);
+        result.set_item(
+            "base",
+            state
+                .base
+                .map(|base| (base.path, base.size, base.modified_ns, base.identity)),
+        )?;
+        result.set_item("pieces", state.pieces)?;
+        result.set_item("added_path", state.added_path)?;
+        result.set_item("added_len", state.added_len)?;
+        result.set_item("revision", state.revision)?;
+        result.set_item("size", state.len)?;
+        Ok(result)
+    }
+
+    #[getter]
+    fn scratch_path(&self, py: Python<'_>) -> PyResult<PathBuf> {
+        py.allow_threads(|| {
+            Ok(self
+                .inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .scratch_path()
+                .to_path_buf())
+        })
+    }
+
+    /// Keep (true) or delete (false) the added file when the document is dropped.
+    fn keep_scratch(&self, py: Python<'_>, keep: bool) -> PyResult<()> {
+        py.allow_threads(|| {
+            self.inner
+                .lock()
+                .map_err(|_| PyOSError::new_err("document lock poisoned"))?
+                .keep_scratch(keep);
+            Ok(())
         })
     }
 
