@@ -10,6 +10,7 @@ from gavi_desktop import app as app_module
 from gavi_desktop import font_settings as fs
 from gavi_desktop import theme as theme_module
 from gavi_desktop.app import EditorWindow
+from gavi_desktop.csv_records import Field, Record
 from gavi_desktop.csv_table import CsvTableModel, CsvTableView
 from gavi_desktop.font_dialog import FontSettingsDialog
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt
@@ -257,6 +258,52 @@ def test_csv_header_separator_marks_resize_handle_in_every_theme():
         QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=target)
         assert view.columnWidth(0) == first_width + 24
         assert view.columnWidth(1) == second_width
+    finally:
+        view.close()
+        view.setStyleSheet("")
+        view.deleteLater()
+        app.sendPostedEvents(view, QEvent.Type.DeferredDelete)
+
+
+def test_csv_drag_selection_is_visible_in_every_theme():
+    app = qt_app()
+    model = CsvTableModel(1)
+    model.header = ("a", "b", "c")
+    model.columns = len(model.header)
+    model.known = 6
+    model.complete = True
+    for row in range(model.known):
+        model.cache[row] = Record(row + 1, row * 10, row * 10 + 10, tuple(
+            Field(f"r{row}c{column}", row * 10 + column * 3, row * 10 + column * 3 + 2, True)
+            for column in range(model.columns)))
+    view = CsvTableView()
+    view.resize(480, 240)
+    view.setModel(model)
+    view.show()
+    try:
+        viewport = view.viewport()
+        start = view.visualRect(model.index(1, 0)).center()
+        end = view.visualRect(model.index(3, 2)).center()
+        QTest.mousePress(viewport, Qt.MouseButton.LeftButton, pos=start)
+        QTest.mouseMove(viewport, (start + end) / 2)
+        QTest.mouseMove(viewport, end)
+        QTest.mouseRelease(viewport, Qt.MouseButton.LeftButton, pos=end)
+        selected = {(index.row(), index.column()) for index in view.selectionModel().selectedIndexes()}
+        assert selected == {(row, column) for row in range(1, 4) for column in range(3)}
+
+        def cell_color(image, row, column):
+            rect = view.visualRect(model.index(row, column))
+            scale = image.devicePixelRatio()
+            return image.pixelColor(int((rect.right() - 3) * scale), int(rect.center().y() * scale))
+
+        for code in theme_module.THEME_ORDER:
+            theme = theme_module.THEMES[code]
+            view.setStyleSheet(theme_module.build_stylesheet(theme))
+            app.processEvents()
+            image = viewport.grab().toImage()
+            # A non-current selected cell, so the focus border does not count.
+            assert cell_color(image, 2, 1) == QColor(theme.sel_bg), code
+            assert cell_color(image, 5, 1) == QColor(theme.canvas_bg), code
     finally:
         view.close()
         view.setStyleSheet("")

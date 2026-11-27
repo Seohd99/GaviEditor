@@ -646,8 +646,9 @@ QTableView#csvTable {{
     color: {t.editor_text};
     border: none;
     gridline-color: {t.csv_grid};
-    selection-background-color: {t.accent_soft};
-    selection-color: {t.text};
+    /* accent_soft (contrast ~1.1:1) hid drag selections; match text selection. */
+    selection-background-color: {t.sel_bg};
+    selection-color: {t.sel_text};
     outline: 0;
 }}
 QTableView#csvTable::item {{
