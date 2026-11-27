@@ -9,7 +9,7 @@ requires-python = ">=3.12"
 dependencies = ["PySide6>=6.7"]
 
 [project.scripts]
-gavi-editor = "gavi_desktop.app:main"
+gavi-editor = "gavi_desktop.launcher:main"
 
 [tool.setuptools.package-data]
 gavi_desktop = ["icon.ico"]

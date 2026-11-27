@@ -261,3 +261,21 @@ def test_saving_writes_only_changed_keys_so_other_processes_keep_theirs():
     assert merged.point_size() == 14
     assert merged.open_mode() == "edit"
 
+
+def test_open_target_defaults_to_tab_and_persists():
+    app()
+    settings = fs.FontSettings()
+    assert settings.open_target() == "tab"
+    changes = []
+    settings.open_target_changed.connect(changes.append)
+    assert settings.set_open_target("window")
+    assert not settings.set_open_target("window")
+    with pytest.raises(ValueError):
+        settings.set_open_target("tabs")
+    assert settings.flush()
+    assert changes == ["window"]
+    assert fs.FontSettings().open_target() == "window"
+    write_config("[open]\ntarget=somewhere\n")
+    invalid = fs.FontSettings()
+    assert invalid.open_target() == "tab"
+    assert invalid.load_problems == ("open_target",)

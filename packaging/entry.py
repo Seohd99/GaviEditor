@@ -330,7 +330,7 @@ def main():
         app.quit()
         return 0
 
-    from gavi_desktop.app import main as app_main
+    from gavi_desktop.launcher import main as app_main
 
     return app_main()
 

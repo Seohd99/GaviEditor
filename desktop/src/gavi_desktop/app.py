@@ -3432,12 +3432,113 @@ class Window(QMainWindow):
 class Workspace:
     """Share document identity and session ownership between editor windows."""
 
-    def __init__(self):
+    def __init__(self, standalone=False):
         self.registry = DocumentRegistry()
         self.lock = threading.Lock()
         self.condition = threading.Condition(self.lock)
         self.sessions = {}
         self.windows = set()
+        self.last_active = None
+        # True when this process could not join the running editor, so its
+        # windows do not share tabs or documents with it.
+        self.standalone = standalone
+
+    def request_target(self):
+        """Return the window that receives forwarded files, or None."""
+        live = [window for window in self.windows if not window._closing]
+        if self.last_active in live:
+            return self.last_active
+        return live[0] if live else None
+
+
+def bring_to_front(window):
+    """Show window above others, restoring it from minimized without unmaximizing."""
+    state = window.windowState()
+    if state & Qt.WindowState.WindowMinimized:
+        window.setWindowState(state & ~Qt.WindowState.WindowMinimized)
+    window.show()
+    window.raise_()
+    window.activateWindow()
+
+
+class _InstanceRouter(QObject):
+    """Open launches that later gaviEditor processes forwarded to this one."""
+
+    RETRY_MS = 200
+
+    def __init__(self, workspace, primary):
+        app = QApplication.instance()
+        super().__init__(app)
+        self._workspace = workspace
+        self._primary = primary
+        self._pending = []
+        self._retry = QTimer(self)
+        self._retry.setSingleShot(True)
+        self._retry.setInterval(self.RETRY_MS)
+        self._retry.timeout.connect(self._drain)
+        # The last window closing must not quit while a launch is on its way.
+        app.setQuitOnLastWindowClosed(False)
+        app.lastWindowClosed.connect(self._last_window_closed)
+        primary.server.requested.connect(self._requested)
+
+    def stop(self):
+        app = QApplication.instance()
+        self._retry.stop()
+        self._primary.server.requested.disconnect(self._requested)
+        app.lastWindowClosed.disconnect(self._last_window_closed)
+        app.setQuitOnLastWindowClosed(True)
+
+    def _requested(self, batch):
+        self._pending.extend(batch)
+        self._drain()
+
+    def _new_window(self):
+        window = EditorWindow(self._workspace)
+        window.show()
+        return window
+
+    def _drain(self):
+        if not self._pending:
+            return
+        target = self._workspace.request_target()
+        if QApplication.activeModalWidget() is not None:
+            # A dialog is waiting for an answer; open after it closes.
+            if target is not None:
+                QApplication.alert(target)
+            self._retry.start()
+            return
+        batch, self._pending = self._pending, []
+        fresh = None
+        if target is None:
+            target = fresh = self._new_window()
+        # One question per batch, not one per launch.
+        mode = target._choose_open_mode() if any(request.paths for request in batch) else None
+        separate = font_settings().open_target() == "window"
+        tab_paths = []
+        for request in batch:
+            if request.new_window or (separate and request.paths):
+                window, fresh = (fresh, None) if fresh is not None else (self._new_window(), None)
+                if request.paths and mode is not None:
+                    window.open_paths(list(request.paths), mode=mode)
+                else:
+                    window.open_startup_document()
+                bring_to_front(window)
+            else:
+                tab_paths.extend(request.paths)
+        if fresh is not None and not (tab_paths and mode is not None):
+            fresh.open_startup_document()
+        if tab_paths and mode is not None:
+            target.open_paths(tab_paths, mode=mode)
+            bring_to_front(target)
+
+    def _last_window_closed(self):
+        if self._pending or self._primary.server.has_pending():
+            self._primary.server.flush()
+            self._drain()
+            if self._workspace.request_target() is not None:
+                return
+        self._primary.close()
+        QApplication.instance().quit()
 
 
 class _TabDropOverlay(QWidget):
@@ -3640,12 +3741,13 @@ class EditorWindow(QMainWindow):
         super().__init__()
         self._theme = current_theme()
         apply_application_theme(self._theme)
-        self.setWindowTitle("gaviEditor")
         self.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
         self.resize(1000, 700)
         self.setAcceptDrops(True)
         self.workspace = workspace or Workspace()
         self.workspace.windows.add(self)
+        self.setWindowTitle(tr("{name} (독립 실행)", name="gaviEditor") if self.workspace.standalone
+                            else "gaviEditor")
         self.registry = self.workspace.registry
         self._registry_lock = self.workspace.lock
         self._registration_pool = TrackedExecutor(max_workers=1, thread_name_prefix="gavi-open")
@@ -3653,6 +3755,8 @@ class EditorWindow(QMainWindow):
         self._session_connections = {}
         self._retired = []
         self._closing = False
+        if self.workspace.last_active is None or self.workspace.last_active._closing:
+            self.workspace.last_active = self
         self._window_close_in_progress = False
         self._close_after_save = None
         self._find_dialog = None
@@ -3720,7 +3824,20 @@ class EditorWindow(QMainWindow):
             mode_menu.addAction(action)
             self.open_mode_actions[mode] = action
         font_settings().open_mode_changed.connect(self._sync_open_mode_actions)
-        save_action = self._action(file_menu, tr("저장"), "Ctrl+S", lambda: self.save_current(False))
+        target_menu = file_menu.addMenu(tr("탐색기에서 파일을 열 때"))
+        self.open_target_actions = {}
+        target_group = QActionGroup(self)
+        target_group.setExclusive(True)
+        for target, label in (("tab", tr("기존 창에 탭으로 열기")), ("window", tr("새 창으로 열기"))):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.setChecked(target == font_settings().open_target())
+            action.triggered.connect(lambda _checked=False, target=target: self.set_open_target(target))
+            target_group.addAction(action)
+            target_menu.addAction(action)
+            self.open_target_actions[target] = action
+        font_settings().open_target_changed.connect(self._sync_open_target_actions)
+        save_action =self._action(file_menu, tr("저장"), "Ctrl+S", lambda: self.save_current(False))
         self._action(file_menu, tr("다른 이름으로 저장…"), "Ctrl+Shift+S", lambda: self.save_current(True))
         self._action(file_menu, tr("다른 인코딩으로 사본 저장…"), "", self.export_current)
         self._action(file_menu, tr("새 창"), "Ctrl+Shift+N", self.new_window)
@@ -4124,9 +4241,14 @@ class EditorWindow(QMainWindow):
         self._drop_marker.hide()
 
     def changeEvent(self, event):
-        # A drag whose release went to another window must not leave the ghost.
-        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
-            self._clear_tab_drag()
+        if event.type() == QEvent.Type.ActivationChange:
+            if self.isActiveWindow():
+                # Files forwarded from Explorer go to the window used last.
+                if not self._closing:
+                    self.workspace.last_active = self
+            else:
+                # A drag whose release went to another window must not leave the ghost.
+                self._clear_tab_drag()
         super().changeEvent(event)
 
     def _drop_tab_at(self, session, source, pos):
@@ -4331,6 +4453,17 @@ class EditorWindow(QMainWindow):
 
     def _sync_open_mode_actions(self, mode):
         action = self.open_mode_actions.get(mode)
+        if action is not None:
+            action.setChecked(True)
+
+    def set_open_target(self, target):
+        settings = font_settings()
+        if settings.set_open_target(target) and not settings.flush():
+            QMessageBox.warning(self, tr("탐색기에서 파일을 열 때"), tr("설정 파일에 저장하지 못했습니다.\n{path}",
+                                                                path=settings.last_save_error))
+
+    def _sync_open_target_actions(self, target):
+        action = self.open_target_actions.get(target)
         if action is not None:
             action.setChecked(True)
 
@@ -4887,10 +5020,12 @@ class EditorWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(self, tr("파일 열기"))
         self.open_paths(paths)
 
-    def open_paths(self, paths, tabs=None):
+    def open_paths(self, paths, tabs=None, mode=None):
+        """Open paths in tabs; ``mode`` skips the read/edit question when already chosen."""
         if not paths or self._closing:
             return False
-        mode = self._choose_open_mode()
+        if mode is None:
+            mode = self._choose_open_mode()
         if mode is None:
             return False
         for path in paths:
@@ -4984,9 +5119,7 @@ class EditorWindow(QMainWindow):
                 if owner_tabs is not None:
                     owner_tabs.setCurrentWidget(session)
                     owner._set_active_tabs(owner_tabs)
-                owner.showNormal()
-                owner.raise_()
-                owner.activateWindow()
+                bring_to_front(owner)
             else:
                 # A previous registration may have been closed after this
                 # lookup but before its queued result reached the UI thread.
@@ -5236,18 +5369,34 @@ class EditorWindow(QMainWindow):
 
 
 def main():
-    app = QApplication(sys.argv)
+    from .launcher import main as launch
+
+    return launch()
+
+
+def run(app, paths, primary=None):
+    """Run the editor event loop; ``primary`` receives launches forwarded by later processes.
+
+    Without ``primary`` this process could not join (or chose not to join) the
+    running editor, and its windows say so in the title.
+    """
     from .i18n import install_qt_translations, set_language
 
     # The language is fixed for the process: every widget is built with it.
     set_language(font_settings().language())
     install_qt_translations(app)
     apply_application_theme(current_theme())
-    window = EditorWindow()
+    window = EditorWindow(Workspace(standalone=primary is None))
+    router = _InstanceRouter(window.workspace, primary) if primary is not None else None
     window.show()
-    if not window.open_paths(sys.argv[1:]):
+    if not window.open_paths(list(paths)):
         window.open_startup_document()
-    result = app.exec()
+    try:
+        result = app.exec()
+    finally:
+        if router is not None:
+            router.stop()
+            primary.close()
     # Keep Qt bridges alive until already-running I/O has returned after the
     # event loop exits. Cancellation is signalled by each window's closeEvent.
     for editor in {window, *window.workspace.windows}:

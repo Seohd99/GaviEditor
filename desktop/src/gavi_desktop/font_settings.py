@@ -12,16 +12,18 @@ from PySide6.QtCore import QCoreApplication, QObject, QSettings, Qt, QTimer, Sig
 from PySide6.QtGui import QFont, QFontDatabase, QGuiApplication
 
 from .i18n import DEFAULT_LANGUAGE, LANGUAGES
+from .paths import APP_DIR_NAME, CONFIG_DIR_ENV
 from .theme import THEMES, default_theme, get_theme
 
 MIN_POINT_SIZE = 6
 MAX_POINT_SIZE = 72
 FALLBACK_POINT_SIZE = 10
 DEFAULT_FONT_FAMILY = "Malgun Gothic"
-SETTINGS_ORGANIZATION = "GaviEditor"
-SETTINGS_APPLICATION = "GaviEditor"
-CONFIG_DIR_ENV = "GAVI_EDITOR_CONFIG_DIR"
+SETTINGS_ORGANIZATION = APP_DIR_NAME
+SETTINGS_APPLICATION = APP_DIR_NAME
 OPEN_MODES = ("ask", "read", "edit")
+# Where files opened from Explorer or another launch go in the running editor.
+OPEN_TARGETS = ("tab", "window")
 TAB_WIDTHS = (2, 4, 8)
 DEFAULT_TAB_WIDTH = 4
 MAX_TAB_WIDTH = 16
@@ -29,7 +31,7 @@ SAVE_DELAY_MS = 500
 _GROUP = "font"
 _VIEW_GROUP = "view"
 _FONT_KEYS = ("font_family", "font_size", "font_weight", "font_italic")
-_KEYS = (*_FONT_KEYS, "show_line_numbers", "tab_width", "language", "theme", "open_mode")
+_KEYS = (*_FONT_KEYS, "show_line_numbers", "tab_width", "language", "theme", "open_mode", "open_target")
 _MAX_FAMILY_LENGTH = 256
 _WEIGHTS = tuple(QFont.Weight(value) for value in range(100, 1000, 100))
 
@@ -159,6 +161,7 @@ class FontSettings(QObject):
     line_numbers_changed = Signal(bool)
     language_changed = Signal(str)
     open_mode_changed = Signal(str)
+    open_target_changed = Signal(str)
     theme_changed = Signal(str)
     tab_width_changed = Signal(int)
 
@@ -170,6 +173,7 @@ class FontSettings(QObject):
         self._tab_width = DEFAULT_TAB_WIDTH
         self._language = DEFAULT_LANGUAGE
         self._open_mode = "ask"
+        self._open_target = "tab"
         self._theme_override = None
         # Only keys changed here (or unreadable on load) are written, so a
         # save never reverts what another process changed in the meantime.
@@ -287,6 +291,20 @@ class FontSettings(QObject):
         self.open_mode_changed.emit(mode)
         return True
 
+    def open_target(self):
+        """``tab`` adds files from Explorer to the last window; ``window`` opens a new one."""
+        return self._open_target
+
+    def set_open_target(self, target):
+        if target not in OPEN_TARGETS:
+            raise ValueError(f"unsupported open target: {target}")
+        if target == self._open_target:
+            return False
+        self._open_target = target
+        self._changed("open_target")
+        self.open_target_changed.emit(target)
+        return True
+
     def line_numbers(self):
         return self._line_numbers
 
@@ -344,6 +362,7 @@ class FontSettings(QObject):
         tab_width = DEFAULT_TAB_WIDTH
         language = DEFAULT_LANGUAGE
         open_mode = "ask"
+        open_target = "tab"
         theme_override = None
         problems = []
         if settings.status() != QSettings.Status.NoError:
@@ -381,6 +400,12 @@ class FontSettings(QObject):
                     open_mode = value.strip()
                 else:
                     problems.append("open_mode")
+            value = settings.value("open/target")
+            if value is not None:
+                if isinstance(value, str) and value.strip() in OPEN_TARGETS:
+                    open_target = value.strip()
+                else:
+                    problems.append("open_target")
             settings.beginGroup(_GROUP)
             values = {key: settings.value(key) for key in _FONT_KEYS}
             settings.endGroup()
@@ -402,6 +427,7 @@ class FontSettings(QObject):
         self._tab_width = tab_width
         self._language = language
         self._open_mode = open_mode
+        self._open_target = open_target
         self._theme_override = theme_override
         # Invalid entries are rewritten with the values in use on the next save.
         self._dirty = set(_KEYS) if "settings" in problems else set(problems)
@@ -412,14 +438,14 @@ class FontSettings(QObject):
                 "font_weight": int(self._font.weight()), "font_italic": self._font.italic(),
                 "show_line_numbers": self._line_numbers, "tab_width": self._tab_width,
                 "language": self._language, "theme": self._theme_override,
-                "open_mode": self._open_mode}
+                "open_mode": self._open_mode, "open_target": self._open_target}
 
     @staticmethod
     def _setting_key(key):
         if key in _FONT_KEYS:
             return f"{_GROUP}/{key}"
-        if key == "open_mode":
-            return "open/mode"
+        if key in ("open_mode", "open_target"):
+            return f"open/{key.removeprefix('open_')}"
         return f"{_VIEW_GROUP}/{key}"
 
     def save(self):
