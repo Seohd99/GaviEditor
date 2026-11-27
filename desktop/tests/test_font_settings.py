@@ -242,3 +242,22 @@ def test_default_settings_location_is_per_user_ini(monkeypatch):
                          fs.SETTINGS_ORGANIZATION, fs.SETTINGS_APPLICATION)
     assert fs.FontSettings._settings().fileName() == settings.fileName()
     assert settings.fileName().endswith("GaviEditor/GaviEditor.ini")
+
+
+def test_saving_writes_only_changed_keys_so_other_processes_keep_theirs():
+    app()
+    write_config("[font]\nfont_size=12\n")
+    first = fs.FontSettings()
+    second = fs.FontSettings()  # loaded before the first one saves, like another process
+    assert first.set_theme("cobalt")
+    assert first.set_tab_width(8)
+    assert first.flush()
+    assert second.step_size(2)
+    assert second.set_open_mode("edit")
+    assert second.flush()
+    merged = fs.FontSettings()
+    assert merged.theme() == "cobalt"
+    assert merged.tab_width() == 8
+    assert merged.point_size() == 14
+    assert merged.open_mode() == "edit"
+

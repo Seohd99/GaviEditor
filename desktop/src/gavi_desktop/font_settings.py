@@ -28,6 +28,8 @@ MAX_TAB_WIDTH = 16
 SAVE_DELAY_MS = 500
 _GROUP = "font"
 _VIEW_GROUP = "view"
+_FONT_KEYS = ("font_family", "font_size", "font_weight", "font_italic")
+_KEYS = (*_FONT_KEYS, "show_line_numbers", "tab_width", "language", "theme", "open_mode")
 _MAX_FAMILY_LENGTH = 256
 _WEIGHTS = tuple(QFont.Weight(value) for value in range(100, 1000, 100))
 
@@ -169,6 +171,9 @@ class FontSettings(QObject):
         self._language = DEFAULT_LANGUAGE
         self._open_mode = "ask"
         self._theme_override = None
+        # Only keys changed here (or unreadable on load) are written, so a
+        # save never reverts what another process changed in the meantime.
+        self._dirty = set()
         self.load_problems = ()
         self.last_save_error = None
         self.wheel = WheelZoom()
@@ -225,11 +230,19 @@ class FontSettings(QObject):
         result.setItalic(font.italic())
         return result
 
+    def _changed(self, key):
+        self._dirty.add(key)
+        self._save_timer.start()
+
     def set_font(self, font):
         font = self.normalized(font)
-        if self._key(font) == self._key(self._font):
+        old, new = self._key(self._font), self._key(font)
+        if old == new:
             return False
         self._font = font
+        for key, before, after in zip(_FONT_KEYS, old, new, strict=True):
+            if before != after:
+                self._dirty.add(key)
         self._save_timer.start()
         self.changed.emit(self.font())
         return True
@@ -257,7 +270,7 @@ class FontSettings(QObject):
         if code == self._language:
             return False
         self._language = code
-        self._save_timer.start()
+        self._changed("language")
         self.language_changed.emit(code)
         return True
 
@@ -270,7 +283,7 @@ class FontSettings(QObject):
         if mode == self._open_mode:
             return False
         self._open_mode = mode
-        self._save_timer.start()
+        self._changed("open_mode")
         self.open_mode_changed.emit(mode)
         return True
 
@@ -282,7 +295,7 @@ class FontSettings(QObject):
         if show == self._line_numbers:
             return False
         self._line_numbers = show
-        self._save_timer.start()
+        self._changed("show_line_numbers")
         self.line_numbers_changed.emit(show)
         return True
 
@@ -297,7 +310,7 @@ class FontSettings(QObject):
         if width == self._tab_width:
             return False
         self._tab_width = width
-        self._save_timer.start()
+        self._changed("tab_width")
         self.tab_width_changed.emit(width)
         return True
 
@@ -310,7 +323,7 @@ class FontSettings(QObject):
         if name == self.theme():
             return False
         self._theme_override = name
-        self._save_timer.start()
+        self._changed("theme")
         self.theme_changed.emit(name)
         return True
 
@@ -369,7 +382,7 @@ class FontSettings(QObject):
                 else:
                     problems.append("open_mode")
             settings.beginGroup(_GROUP)
-            values = {key: settings.value(key) for key in ("font_family", "font_size", "font_weight", "font_italic")}
+            values = {key: settings.value(key) for key in _FONT_KEYS}
             settings.endGroup()
             parsers = (("font_family", _parse_family, font.setFamily),
                        ("font_size", _parse_size, font.setPointSize),
@@ -390,31 +403,41 @@ class FontSettings(QObject):
         self._language = language
         self._open_mode = open_mode
         self._theme_override = theme_override
+        # Invalid entries are rewritten with the values in use on the next save.
+        self._dirty = set(_KEYS) if "settings" in problems else set(problems)
         return not problems
+
+    def _values(self):
+        return {"font_family": self._font.family(), "font_size": self._font.pointSize(),
+                "font_weight": int(self._font.weight()), "font_italic": self._font.italic(),
+                "show_line_numbers": self._line_numbers, "tab_width": self._tab_width,
+                "language": self._language, "theme": self._theme_override,
+                "open_mode": self._open_mode}
+
+    @staticmethod
+    def _setting_key(key):
+        if key in _FONT_KEYS:
+            return f"{_GROUP}/{key}"
+        if key == "open_mode":
+            return "open/mode"
+        return f"{_VIEW_GROUP}/{key}"
 
     def save(self):
         self._save_timer.stop()
         settings = self._settings()
-        settings.beginGroup(_GROUP)
-        settings.setValue("font_family", self._font.family())
-        settings.setValue("font_size", self._font.pointSize())
-        settings.setValue("font_weight", int(self._font.weight()))
-        settings.setValue("font_italic", self._font.italic())
-        settings.endGroup()
-        settings.setValue(f"{_VIEW_GROUP}/show_line_numbers", self._line_numbers)
-        settings.setValue(f"{_VIEW_GROUP}/tab_width", self._tab_width)
-        settings.setValue(f"{_VIEW_GROUP}/language", self._language)
-        if self._theme_override is not None:
-            settings.setValue(f"{_VIEW_GROUP}/theme", self._theme_override)
-        else:
-            settings.remove(f"{_VIEW_GROUP}/theme")
-        settings.setValue("open/mode", self._open_mode)
+        values = self._values()
+        for key in sorted(self._dirty):
+            if values[key] is None:
+                settings.remove(self._setting_key(key))
+            else:
+                settings.setValue(self._setting_key(key), values[key])
         settings.sync()
         # A malformed file is rewritten with valid values and still reports
         # FormatError from its initial read, so only access errors fail.
         if settings.status() == QSettings.Status.AccessError:
             self.last_save_error = self.settings_path()
             return False
+        self._dirty.clear()
         self.last_save_error = None
         self.load_problems = ()
         return True
