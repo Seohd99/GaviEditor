@@ -10,3 +10,6 @@ target/
 *.egg-info/
 dist/
 build/
+RTK.md
+artifacts/
+desktop/.*-cache/
