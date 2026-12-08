@@ -160,8 +160,28 @@ def visible_texts(window):
 @pytest.mark.parametrize(
     ("language", "menu_text", "about_text"),
     [
-        ("ko", "gaviEditor 정보", "gaviEditor\n대용량 텍스트 편집기"),
-        ("en", "About gaviEditor", "gaviEditor\nLarge text editor"),
+        (
+            "ko",
+            "gaviEditor 정보",
+            (
+                "gaviEditor\n"
+                "대용량 텍스트 편집기\n\n"
+                "라이선스: MIT License (개인·기업·상업적 사용 가능)\n"
+                "GUI: PySide6 / Qt (LGPL-3.0, 동적 링크)\n"
+                "제3자 라이선스 정보는 설치 폴더의 THIRD_PARTY.md 및 licenses/를 참고하세요."
+            ),
+        ),
+        (
+            "en",
+            "About gaviEditor",
+            (
+                "gaviEditor\n"
+                "Large text editor\n\n"
+                "License: MIT License (free for personal and commercial use)\n"
+                "GUI: PySide6 / Qt (LGPL-3.0, dynamically linked)\n"
+                "See THIRD_PARTY.md and licenses/ in the application folder for third-party notices."
+            ),
+        ),
     ],
 )
 def test_product_name_in_window_and_about(language, menu_text, about_text, monkeypatch):

@@ -132,7 +132,19 @@ EN = {
     "편집 문서 인코딩을 바꿔 저장…": "Save Document with Encoding…",
     "도움말": "Help",
     "gaviEditor 정보": "About gaviEditor",
-    "gaviEditor\n대용량 텍스트 편집기": "gaviEditor\nLarge text editor",
+    (
+        "gaviEditor\n"
+        "대용량 텍스트 편집기\n\n"
+        "라이선스: MIT License (개인·기업·상업적 사용 가능)\n"
+        "GUI: PySide6 / Qt (LGPL-3.0, 동적 링크)\n"
+        "제3자 라이선스 정보는 설치 폴더의 THIRD_PARTY.md 및 licenses/를 참고하세요."
+    ): (
+        "gaviEditor\n"
+        "Large text editor\n\n"
+        "License: MIT License (free for personal and commercial use)\n"
+        "GUI: PySide6 / Qt (LGPL-3.0, dynamically linked)\n"
+        "See THIRD_PARTY.md and licenses/ in the application folder for third-party notices."
+    ),
     "주요 기능": "Main Toolbar",
     "다음 탭": "Next Tab",
     "이전 탭": "Previous Tab",

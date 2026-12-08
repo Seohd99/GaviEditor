@@ -6,9 +6,14 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: write
+
 jobs:
   package:
     runs-on: windows-latest
+    env:
+      QT_QPA_FONTDIR: C:\Windows\Fonts
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,8 +26,82 @@ jobs:
       - name: Build and smoke-test portable application
         shell: pwsh
         run: ./scripts/build-portable.ps1 -Python python
+      - name: Package portable zip and SHA-256 checksum
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $zipName = "gaviEditor-$($env:GITHUB_REF_NAME)-win64-portable.zip"
+          } else {
+            $zipName = "gaviEditor-win64-portable.zip"
+          }
+          $zipPath = Join-Path "dist" $zipName
+          Compress-Archive -Path "dist/gaviEditor" -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumPath = Join-Path "dist" "SHA256SUMS.txt"
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $sumPath), "$hash  $zipName`n", $utf8NoBom)
+          "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "ZIP_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: actions/upload-artifact@v4
         with:
           name: gaviEditor
-          path: dist/gaviEditor/
+          path: |
+            dist/gaviEditor/
+            dist/${{ env.ZIP_NAME }}
+            dist/SHA256SUMS.txt
           if-no-files-found: error
+      - name: Create GitHub Release for tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $zipPath = Join-Path "dist" $env:ZIP_NAME
+          $sumPath = Join-Path "dist" "SHA256SUMS.txt"
+          $notesPath = Join-Path "dist" "release-notes.md"
+          $notesLines = @(
+            "## gaviEditor $tag (Windows x64 Portable)"
+            ""
+            "압축(``$($env:ZIP_NAME)``)을 해제한 뒤 ``gaviEditor\gaviEditor.exe``를 바로 실행할 수 있습니다. (Python·Rust 설치 불필요)"
+            ""
+            "### 주요 기능"
+            "- Rust 코어 + PySide6 기반 대용량 텍스트 읽기/편집(64비트 오프셋·제한 청크·희소 인덱스·piece tree)"
+            "- 안전한 임시 파일 교체 저장, 외부 변경 감지, 3초 주기 비파괴 자동 백업 및 세션 복원"
+            "- UTF-8(BOM), UTF-16 LE/BE, CP949, EUC-KR, ASCII 읽기·편집·인코딩/줄바꿈(LF·CRLF·CR) 변환"
+            "- CSV/TSV 가상 표 보기(셀 편집·Undo, 열 필터링, 외부 병합 정렬, Excel 호환 복사)"
+            "- 구문 강조(JS/TS/JSON/HTML/XML/CSS/Markdown ≤ 4 MiB), Markdown 미리보기(≤ 1 MiB)"
+            "- 좌우 분할 화면, 창 간 탭 드래그 이동, 단일 인스턴스 실행, 4종 테마 및 한국어/English 지원"
+            ""
+            "### 상업적 사용 및 라이선스"
+            "- **MIT License**: 개인·기업·상업적 환경에서 무료로 사용·수정·배포할 수 있습니다."
+            "- **PySide6 / Qt (LGPL-3.0)**: 동적 링크(``--onedir``) 방식으로 배포되며, 패키지 내부의 ``LICENSE.txt``, ``THIRD_PARTY.md``, ``licenses/``를 함께 제공합니다."
+            ""
+            "### 사전 배포(Alpha) 및 실행 안내"
+            "- 미서명 포터블 실행 파일이므로 최초 실행 시 Windows SmartScreen(``Windows의 PC 보호``) 경고가 표시될 수 있습니다(``추가 정보 → 실행``)."
+            "- 실장치(물리 입력·Windows IME·다른 PC) 및 초대용량 실파일 검증은 계속 진행 중입니다."
+            ""
+            "### 무결성 체크섬 (SHA-256)"
+            "- ``$($env:ZIP_NAME)``: ``$($env:ZIP_SHA256)``"
+          )
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $notesPath), ($notesLines -join "`n") + "`n", $utf8NoBom)
+
+          $prereleaseArgs = @()
+          if ($tag -match '-') {
+            $prereleaseArgs = @('--prerelease')
+          }
+
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload $tag $zipPath $sumPath --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "gaviEditor $tag" --notes-file $notesPath @prereleaseArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag $zipPath $sumPath --title "gaviEditor $tag" --notes-file $notesPath @prereleaseArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

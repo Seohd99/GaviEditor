@@ -4618,7 +4618,17 @@ class EditorWindow(QMainWindow):
         apply_window_chrome(self, self._theme)
 
     def show_about(self):
-        QMessageBox.about(self, "gaviEditor", tr("gaviEditor\n대용량 텍스트 편집기"))
+        QMessageBox.about(
+            self,
+            "gaviEditor",
+            tr(
+                "gaviEditor\n"
+                "대용량 텍스트 편집기\n\n"
+                "라이선스: MIT License (개인·기업·상업적 사용 가능)\n"
+                "GUI: PySide6 / Qt (LGPL-3.0, 동적 링크)\n"
+                "제3자 라이선스 정보는 설치 폴더의 THIRD_PARTY.md 및 licenses/를 참고하세요."
+            ),
+        )
 
     def choose_language(self, code):
         """Save the UI language; the running windows keep theirs until restart."""

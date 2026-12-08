@@ -82,7 +82,8 @@ def main():
     contents = f"""# 제3자 라이선스 정보
 
 이 문서는 빌드 환경에서 수집한 라이선스 정보입니다.
-프로젝트 자체의 라이선스는 같은 폴더의 LICENSE.txt를 참조하세요.
+gaviEditor 자체의 라이선스는 같은 폴더의 LICENSE.txt(MIT License)이며, 개인·기업·상업적 환경에서 무료로 사용·수정·배포할 수 있습니다.
+이 포터블 배포본은 UI 프레임워크로 PySide6 / Qt (LGPL-3.0)를 동적 링크(`_internal/` 아래 별도 DLL)로 사용하며, 사용하는 Qt 모듈(`QtCore`, `QtGui`, `QtWidgets`, `QtNetwork`)은 모두 LGPL-3.0 대상입니다. 사용자는 LGPL-3.0 조건에 따라 호환되는 Qt/PySide6 라이브러리를 교체해 실행할 수 있습니다.
 
 - CPython {sys.version.split()[0]}: licenses/Python-LICENSE.txt 참조.
 - PySide6 {pyside_version}, Shiboken6 {importlib.metadata.version('shiboken6')}, Qt {qVersion()}:

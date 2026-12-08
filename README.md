@@ -46,6 +46,12 @@
 
 ## 빠른 시작
 
+### 0. 실행 파일 다운로드 (Windows Portable)
+
+Python이나 Rust 설치 없이 바로 실행하려면 [GitHub Releases](https://github.com/Seohd99/GaviEditor/releases)에서 `gaviEditor-*-win64-portable.zip`을 받아 압축을 푼 뒤 `gaviEditor.exe`를 실행하세요.
+
+- 현재 **Alpha 프리릴리스** 단계의 미서명 실행 파일이므로, 최초 실행 시 Windows SmartScreen("Windows의 PC 보호") 경고가 나타날 수 있습니다(`추가 정보 → 실행`). 다운로드한 `SHA256SUMS.txt`로 무결성을 검증할 수 있습니다.
+
 ### 1. 소스에서 실행 (개발/테스트)
 
 Windows용 **Python 3.12 이상**이 필요합니다. 프로젝트에 `.venv`가 이미 준비되어 있다면 루트의 `실행.cmd`를 더블 클릭해 실행할 수 있습니다.
@@ -156,5 +162,5 @@ GitHub Actions 워크플로([Windows CI](.github/workflows/ci.yml), [Windows Por
 
 버그 제보, 개선 제안, Pull Request를 환영합니다. 참여 전 [기여 가이드(CONTRIBUTING.md)](CONTRIBUTING.md)를 확인해 주세요.
 
-- 프로젝트 소스 코드 라이선스는 [MIT License](LICENSE)입니다.
-- GUI 프레임워크로 [PySide6](https://doc.qt.io/qtforpython-6/) (LGPL-3.0)를 사용하며, 동봉/참조 서드파티 라이선스 문서는 `licenses/`에서 확인할 수 있습니다.
+- **개인·기업·상업적 사용 무료**: gaviEditor 소스 코드와 배포본은 [MIT License](LICENSE)를 따르므로 개인, 회사, 상업적 환경에서도 비용이나 별도 계약 없이 자유롭게 사용·수정·배포할 수 있습니다.
+- **Qt / PySide6 (LGPL-3.0) 준수**: UI에 사용하는 Qt 모듈(`QtCore`, `QtGui`, `QtWidgets`, `QtNetwork`)은 모두 LGPL-3.0 대상이며, 포터블 빌드는 `--onedir` 동적 링크 방식을 유지해 `LICENSE.txt`, `THIRD_PARTY.md`, `licenses/` 원문과 소스 링크를 함께 동봉합니다.
