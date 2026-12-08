@@ -4,12 +4,22 @@
   <p><strong>Windows를 위한 빠르고 가벼운 오픈소스 대용량 텍스트·CSV 에디터</strong></p>
   <p>A fast, lightweight, open-source large text &amp; CSV editor for Windows, built with Rust and PySide6.</p>
   <p>
+    <a href="https://github.com/Seohd99/GaviEditor/releases">
+      <img src="https://img.shields.io/github/v/release/Seohd99/GaviEditor?include_prereleases&amp;label=Windows%20Download&amp;color=0f766e&amp;style=for-the-badge" alt="Windows Download" />
+    </a>
+    <a href="https://github.com/Seohd99/GaviEditor/actions/workflows/ci.yml">
+      <img src="https://github.com/Seohd99/GaviEditor/actions/workflows/ci.yml/badge.svg" alt="Windows CI" />
+    </a>
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
+    </a>
+  </p>
+  <p>
     <code>Windows x64</code> ·
     <code>Python 3.12+</code> ·
     <code>Rust (PyO3)</code> ·
-    <code>PySide6</code> ·
-    <code>MIT License</code> ·
-    <code>Phase 2 Alpha</code>
+    <code>PySide6 (LGPL-3.0)</code> ·
+    <code>개인·기업·상업적 사용 무료</code>
   </p>
 </div>
 
@@ -46,11 +56,27 @@
 
 ## 빠른 시작
 
-### 0. 실행 파일 다운로드 (Windows Portable)
+### 0. 실행 파일 다운로드 (Windows)
 
-Python이나 Rust 설치 없이 바로 실행하려면 [GitHub Releases](https://github.com/Seohd99/GaviEditor/releases)에서 `gaviEditor-*-win64-portable.zip`을 받아 압축을 푼 뒤 `gaviEditor.exe`를 실행하세요.
+Python이나 Rust 설치 없이 바로 사용하려면 [GitHub Releases](https://github.com/Seohd99/GaviEditor/releases)에서 아래 두 가지 방식 중 하나를 내려받으세요.
 
-- 현재 **Alpha 프리릴리스** 단계의 미서명 실행 파일이므로, 최초 실행 시 Windows SmartScreen("Windows의 PC 보호") 경고가 나타날 수 있습니다(`추가 정보 → 실행`). 다운로드한 `SHA256SUMS.txt`로 무결성을 검증할 수 있습니다.
+- **설치 파일 (추천, `gaviEditor-*-win64-setup.exe`)**: 시작 메뉴 등록, 선택적 바탕화면 아이콘, 탐색기 우클릭 **`gaviEditor로 열기`** 메뉴를 함께 설정합니다.
+- **포터블 버전 (`gaviEditor-*-win64-portable.zip`)**: 원하는 폴더에 압축을 푼 뒤 `gaviEditor.exe`를 바로 실행합니다.
+
+**무결성(SHA-256) 및 빌드 출처 검증**
+
+모든 공식 릴리스는 `SHA256SUMS.txt`와 **GitHub Build Provenance Attestation**을 함께 제공합니다. PowerShell에서 다운로드한 파일이 공식 GitHub Actions 빌드와 일치하는지 바로 검증할 수 있습니다.
+
+```powershell
+# 1) SHA-256 해시 확인 (SHA256SUMS.txt 값과 비교)
+Get-FileHash .\gaviEditor-v0.1.0-alpha.2-win64-setup.exe -Algorithm SHA256
+
+# 2) GitHub 공식 빌드 출처 증명 확인 (GitHub CLI 필요)
+gh attestation verify .\gaviEditor-v0.1.0-alpha.2-win64-setup.exe --repo Seohd99/GaviEditor
+```
+
+- 현재 **Alpha 프리릴리스** 단계의 미서명 실행 파일이므로 최초 실행 시 Windows SmartScreen("Windows의 PC 보호") 경고가 나타날 수 있습니다(`추가 정보 → 실행`).
+- 향후 `winget` 패키지 등록용 매니페스트는 [scripts/generate_winget_manifests.py](scripts/generate_winget_manifests.py)로 생성할 수 있습니다.
 
 ### 1. 소스에서 실행 (개발/테스트)
 
