@@ -39,6 +39,7 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QFileDialog,
     QFrame,
+    QHBoxLayout,
     QInputDialog,
     QLabel,
     QMainWindow,
@@ -49,6 +50,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTabWidget,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -1314,7 +1316,8 @@ class Window(QMainWindow):
         font = current_font()
         views = (self.viewer, self.edit_canvas, self.csv_view)
         # Reparenting a tab can restore the font Qt cached at stylesheet polish.
-        if any(view is not None and view.font() != font for view in views):
+        if (any(view is not None and view.font() != font for view in views)
+                or (self._markdown_view is not None and self._markdown_view.document().defaultFont() != font)):
             self.apply_font(font)
         elif self._font_reflow_pending:
             self._reflow_font()
@@ -1539,7 +1542,7 @@ class Window(QMainWindow):
             # the user changes focus, the anchor naturally stops matching.
             self.viewer.setFocus()
         restore_focus = (enabled and not canvas.isEnabled() and self.viewer.hasFocus() and
-                         self.isVisible() and self.csv_view is None)
+                         self.isVisible() and self.csv_view is None and self._markdown_view is None)
         canvas.setEnabled(enabled)
         if restore_focus:
             canvas.setFocus()
@@ -2911,6 +2914,9 @@ class Window(QMainWindow):
             return
         from .markdown_preview import MarkdownPreview
 
+        self.viewer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.viewer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.viewer.viewport().hide()
         view = MarkdownPreview(self.viewer)
         view.setGeometry(self.viewer.rect())
         # Parsing runs on the GUI thread (PySide keeps the GIL during
@@ -2936,10 +2942,23 @@ class Window(QMainWindow):
         view, self._markdown_view = self._markdown_view, None
         if view is not None:
             focused = view.hasFocus()
+            self.viewer.removeEventFilter(self)
             view.hide()
             view.deleteLater()
+            self.viewer.viewport().show()
+            if self.edit_canvas is None:
+                self.viewer.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                self.viewer.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+                self.viewer.refresh_layout()
+                self.viewer.viewport().update()
+            else:
+                self.edit_canvas.setGeometry(self.viewer.viewport().rect())
+                self.edit_canvas.update_rows()
             if focused:
-                self.viewer.setFocus()
+                target = (self.edit_canvas
+                          if self.edit_canvas is not None and not self.edit_canvas.isHidden()
+                          else self.viewer)
+                target.setFocus()
         if was_active:
             self.view_mode_changed.emit()
 
@@ -3714,6 +3733,9 @@ class _StyledToolBar(QToolBar):
         self._theme = theme
         self._divider_after = ()
         self._segment_actions = ()
+        self._segment_widget = None
+        self._segment_widget_action = None
+        self._segment_buttons = {}
         self.setMovable(False)
         self.setFloatable(False)
         self.setIconSize(QSize(15, 15))
@@ -3733,6 +3755,63 @@ class _StyledToolBar(QToolBar):
         if event.type() == QEvent.Type.StyleChange:
             self._apply_layout_metrics()
 
+    def add_segment_actions(self, actions):
+        container = QWidget(self)
+        container.setObjectName("modeSegment")
+        layout = QHBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        self._segment_buttons.clear()
+        for action in actions:
+            button = QToolButton(container)
+            button.setAutoRaise(True)
+            button.setToolButtonStyle(self.toolButtonStyle())
+            button.setIconSize(self.iconSize())
+            button.setDefaultAction(action)
+            layout.addWidget(button)
+            self._segment_buttons[action] = button
+        self._segment_widget = container
+        self._segment_actions = tuple(actions)
+        self._segment_widget_action = self.addWidget(container)
+
+    def widgetForAction(self, action):
+        if action in self._segment_buttons:
+            return self._segment_buttons[action]
+        return super().widgetForAction(action)
+
+    def set_segment_visibility(self, visibility_by_action):
+        visible = []
+        for action in self._segment_actions:
+            shown = bool(visibility_by_action.get(action, False))
+            button = self._segment_buttons.get(action)
+            if button is not None:
+                button.setVisible(shown)
+            if shown:
+                visible.append(action)
+        show_container = len(visible) >= 2
+        if show_container:
+            for index, action in enumerate(visible):
+                button = self._segment_buttons.get(action)
+                if button is None:
+                    continue
+                if index == 0:
+                    pos = "left"
+                elif index == len(visible) - 1:
+                    pos = "right"
+                else:
+                    pos = "middle"
+                if button.property("segPos") != pos:
+                    button.setProperty("segPos", pos)
+                    _repolish(button)
+        if self._segment_widget_action is not None:
+            self._segment_widget_action.setVisible(show_container)
+        if self._segment_widget is not None:
+            self._segment_widget.setVisible(show_container)
+            if show_container:
+                self._segment_widget.adjustSize()
+                self._segment_widget.updateGeometry()
+        self.update()
+
     def configure_groups(self, divider_after, segment_actions):
         self._divider_after = tuple(divider_after)
         self._segment_actions = tuple(segment_actions)
@@ -3746,26 +3825,24 @@ class _StyledToolBar(QToolBar):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        if len(self._segment_actions) >= 2:
-            left = self.widgetForAction(self._segment_actions[0])
-            right = self.widgetForAction(self._segment_actions[-1])
-            if left is not None and right is not None and left.isVisible() and right.isVisible():
-                # Exclude the 18px left group margin on the left segmented button.
-                left_box = left.geometry().adjusted(18, 0, -1, 0)
-                right_box = right.geometry().adjusted(1, 0, 0, 0)
-                track = left_box.united(right_box).adjusted(-3, -2, 3, 2)
-                painter.setBrush(self._theme.seg_bg_color)
-                painter.setPen(QPen(self._theme.seg_border_color, 1))
-                painter.drawRoundedRect(QRectF(track).adjusted(0.5, 0.5, -0.5, -0.5), 9.0, 9.0)
+        seg = self._segment_widget
+        if seg is not None and seg.isVisible():
+            track = seg.geometry().adjusted(-3, -2, 3, 2)
+            painter.setBrush(self._theme.seg_bg_color)
+            painter.setPen(QPen(self._theme.seg_border_color, 1))
+            painter.drawRoundedRect(QRectF(track).adjusted(0.5, 0.5, -0.5, -0.5), 9.0, 9.0)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setPen(self._theme.divider_color)
         for action in self._divider_after:
             widget = self.widgetForAction(action)
             if widget is None or not widget.isVisible():
                 continue
-            gap = 10 if self._segment_actions and action is self._segment_actions[-1] else 9
             rect = widget.geometry()
-            x = rect.right() + gap
+            x = rect.right() + 9
+            painter.drawLine(x, rect.top() + 4, x, rect.bottom() - 4)
+        if seg is not None and seg.isVisible():
+            rect = seg.geometry()
+            x = rect.right() + 10
             painter.drawLine(x, rect.top() + 4, x, rect.bottom() - 4)
         painter.end()
 
@@ -4074,14 +4151,20 @@ class EditorWindow(QMainWindow):
             (self.split_action, "split"),
             (find_action, "search"),
         )
+        segments = (text_action, table_action, self.markdown_action)
+        for action, _icon_name in self._toolbar_icons:
+            shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
+            label = action.text()
+            action.setToolTip(tr("{label} ({shortcut})", label=label, shortcut=shortcut) if shortcut else label)
         for action, _icon_name in self._toolbar_icons:
             if action is text_action:
                 spacer = QWidget(toolbar)
                 spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
                 toolbar.addWidget(spacer)
-            shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
-            label = action.text()
-            action.setToolTip(tr("{label} ({shortcut})", label=label, shortcut=shortcut) if shortcut else label)
+                toolbar.add_segment_actions(segments)
+                continue
+            if action in (table_action, self.markdown_action):
+                continue
             toolbar.addAction(action)
         for action in (undo_action, redo_action):
             button = toolbar.widgetForAction(action)
@@ -4101,8 +4184,7 @@ class EditorWindow(QMainWindow):
         markdown_button = toolbar.widgetForAction(self.markdown_action)
         if markdown_button is not None:
             markdown_button.setProperty("segPos", "right")
-        segments = (text_action, table_action, self.markdown_action)
-        toolbar.configure_groups((save_action, self.markdown_action), segments)
+        toolbar.configure_groups((save_action,), segments)
         self._apply_toolbar_icons(self._theme)
         self._sync_toolbar_mode()
         self._action(self, tr("다음 탭"), "Ctrl+Tab", lambda: self._switch_tab(1))
@@ -4490,7 +4572,9 @@ class EditorWindow(QMainWindow):
                     self._pane_parts[self.split_tabs][0].hide()
                     if current is not None:
                         self.tabs.setCurrentWidget(current)
-                        self._focus_session(current)
+                    target = current or self.tabs.currentWidget()
+                    if target is not None:
+                        self._focus_session(target)
             self._update_panes()
         if self.split_action.isChecked() != enabled:
             self.split_action.setChecked(enabled)
@@ -4535,7 +4619,7 @@ class EditorWindow(QMainWindow):
 
     @staticmethod
     def _focus_session(session):
-        for widget in (session.csv_view, session.edit_canvas, session.viewer):
+        for widget in (session._markdown_view, session.csv_view, session.edit_canvas, session.viewer):
             if widget is not None and not widget.isHidden():
                 widget.setFocus()
                 return
@@ -4593,19 +4677,26 @@ class EditorWindow(QMainWindow):
             return
         session = self.current_session()
         is_markdown = session is not None and session.markdown_preview_active()
+        markdown_supported = session is not None and session.supports_markdown_preview()
         self.markdown_action.setChecked(is_markdown)
-        self.markdown_action.setEnabled(session is not None and session.supports_markdown_preview())
+        self.markdown_action.setEnabled(markdown_supported)
         is_csv = session is not None and session.csv_view is not None
         table_supported = session is not None and session.supports_table_view()
         for action in self._table_actions:
             action.setEnabled(table_supported)
+        show_modes = table_supported or markdown_supported
+        self._toolbar.set_segment_visibility({
+            self._text_action: show_modes,
+            self._table_action: table_supported,
+            self.markdown_action: markdown_supported,
+        })
         theme = self._theme
         for action, icon_name, active in (
             (self._text_action, "text", not is_csv and not is_markdown),
             (self._table_action, "table", is_csv),
             (self.markdown_action, "markdown", is_markdown),
         ):
-            color = theme.seg_active_text if active else theme.muted
+            color = theme.seg_active_text if active else theme.toolbar_text
             action.setIcon(toolbar_icon(icon_name, color, disabled_hex=theme.disabled_text))
             button = self._toolbar.widgetForAction(action)
             if button is not None and button.property("segActive") != active:

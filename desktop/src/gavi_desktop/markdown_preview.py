@@ -6,7 +6,7 @@ the visible browser, which lays out synchronously; after it is attached the
 layout continues in idle steps.
 """
 
-from PySide6.QtGui import QImage, QTextDocument
+from PySide6.QtGui import QImage, QPalette, QTextDocument
 from PySide6.QtWidgets import QFrame, QTextBrowser
 
 from .font_settings import font_settings
@@ -17,6 +17,7 @@ class MarkdownPreview(QTextBrowser):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("markdownPreview")
+        self.setBackgroundRole(QPalette.ColorRole.Base)
         self._horizontal_wheel = HorizontalWheel()
         self.setFrameShape(QFrame.Shape.NoFrame)
         # Links are shown but never followed: no browser and no file access.
@@ -24,6 +25,7 @@ class MarkdownPreview(QTextBrowser):
         self.setOpenExternalLinks(False)
 
     def set_markdown(self, text, font):
+        self.setFont(font)
         document = QTextDocument(self)
         document.setDefaultFont(font)
         document.setDocumentMargin(16)
@@ -32,6 +34,7 @@ class MarkdownPreview(QTextBrowser):
         self.setDocument(document)
 
     def apply_font(self, font):
+        self.setFont(font)
         self.document().setDefaultFont(font)
 
     def loadResource(self, kind, name):

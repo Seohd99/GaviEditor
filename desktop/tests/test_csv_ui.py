@@ -434,22 +434,30 @@ def test_table_toolbar_rejects_text_and_accepts_uppercase_tsv(tmp_path, monkeypa
     window = EditorWindow()
     window.show()
     try:
+        toolbar = window._toolbar
+        text_btn = toolbar.widgetForAction(window._text_action)
+        table_btn = toolbar.widgetForAction(window._table_action)
+        preview_btn = toolbar.widgetForAction(window.markdown_action)
         window.open_file(normal)
         wait_for(app, lambda: window.current_session() is not None and window.current_session().first_page)
         text_pane = window.current_session()
         assert not window._table_action.isEnabled()
+        assert not text_btn.isVisible() and not table_btn.isVisible() and not preview_btn.isVisible()
         window._table_action.trigger()
         assert text_pane.csv_view is None and text_pane.edit_controller is None
         assert window.current_session() is text_pane
 
         window.open_file(table)
         wait_for(app, lambda: window.current_session() is not text_pane and window._table_action.isEnabled())
+        assert text_btn.isVisible() and table_btn.isVisible() and not preview_btn.isVisible()
+        assert text_btn.property("segPos") == "left" and table_btn.property("segPos") == "right"
         table_pane = window.current_session()
         window._table_action.trigger()
         wait_for(app, lambda: table_pane.csv_model is not None and table_pane.csv_model.rowCount() == 1)
         assert table_pane.csv_model.data(table_pane.csv_model.index(0, 1)) == "second"
         window.tabs.setCurrentWidget(text_pane)
         assert not window._table_action.isEnabled()
+        assert not text_btn.isVisible() and not table_btn.isVisible() and not preview_btn.isVisible()
     finally:
         close(window)
 

@@ -69,10 +69,10 @@ Python이나 Rust 설치 없이 바로 사용하려면 [GitHub Releases](https:/
 
 ```powershell
 # 1) SHA-256 해시 확인 (SHA256SUMS.txt 값과 비교)
-Get-FileHash .\gaviEditor-v0.1.0-alpha.2-win64-setup.exe -Algorithm SHA256
+Get-FileHash .\gaviEditor-v0.1.0-alpha.3-win64-setup.exe -Algorithm SHA256
 
 # 2) GitHub 공식 빌드 출처 증명 확인 (GitHub CLI 필요)
-gh attestation verify .\gaviEditor-v0.1.0-alpha.2-win64-setup.exe --repo Seohd99/GaviEditor
+gh attestation verify .\gaviEditor-v0.1.0-alpha.3-win64-setup.exe --repo Seohd99/GaviEditor
 ```
 
 - 현재 **Alpha 프리릴리스** 단계의 미서명 실행 파일이므로 최초 실행 시 Windows SmartScreen("Windows의 PC 보호") 경고가 나타날 수 있습니다(`추가 정보 → 실행`).

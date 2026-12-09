@@ -160,9 +160,9 @@ THEMES = {
         accent_text="#ffffff",
         seg_bg="#eff1f4",
         seg_border="#dfe3e8",
-        seg_active_bg="#ffffff",
-        seg_active_text="#0f766e",
-        seg_active_border="#d5dce3",
+        seg_active_bg="#0f766e",
+        seg_active_text="#ffffff",
+        seg_active_border="#0d635d",
         hover_bg="#eef0f4",
         hover_border="#dce0e7",
         divider="#e2e5ea",
@@ -225,9 +225,9 @@ THEMES = {
         accent_text="#ffffff",
         seg_bg="#ede7dc",
         seg_border="#dfd6c8",
-        seg_active_bg="#fdfcfa",
-        seg_active_text="#b3520f",
-        seg_active_border="#d9cebe",
+        seg_active_bg="#bd5b15",
+        seg_active_text="#ffffff",
+        seg_active_border="#a34d11",
         hover_bg="#eee8dd",
         hover_border="#ddd4c5",
         divider="#e0d8cb",
@@ -290,9 +290,9 @@ THEMES = {
         accent_text="#ffffff",
         seg_bg="#eaedf5",
         seg_border="#dce1ec",
-        seg_active_bg="#ffffff",
-        seg_active_text="#1d4ed8",
-        seg_active_border="#cfd8ea",
+        seg_active_bg="#1d4ed8",
+        seg_active_text="#ffffff",
+        seg_active_border="#1a44be",
         hover_bg="#eaeff8",
         hover_border="#d5deee",
         divider="#dde3ee",
@@ -350,14 +350,14 @@ THEMES = {
         match_bg="#4b4320",
         match_border="#facc15",
         accent="#2dd4bf",
-        accent_soft="#1c3335",
-        accent_border="#285e5a",
+        accent_soft="#1e4646",
+        accent_border="#2fb6a8",
         accent_text="#0b1615",
         seg_bg="#111419",
-        seg_border="#262c37",
-        seg_active_bg="#222732",
-        seg_active_text="#2dd4bf",
-        seg_active_border="#333b4a",
+        seg_border="#2f3747",
+        seg_active_bg="#2dd4bf",
+        seg_active_text="#0b1615",
+        seg_active_border="#5eead4",
         hover_bg="#232833",
         hover_border="#313847",
         divider="#282e39",
@@ -513,6 +513,9 @@ QToolBar#mainToolbar {{
     border-bottom: 1px solid {t.toolbar_border};
     /* Margins and spacing are pinned in app._StyledToolBar, not QSS. */
 }}
+QWidget#modeSegment {{
+    background: transparent;
+}}
 QToolBar#mainToolbar QToolButton {{
     background: transparent;
     color: {t.toolbar_text};
@@ -531,7 +534,7 @@ QToolBar#mainToolbar QToolButton:pressed {{
 }}
 QToolBar#mainToolbar QToolButton:checked {{
     background-color: {t.accent_soft};
-    border-color: {t.accent_border};
+    border-color: {t.accent};
     color: {t.accent};
     font-weight: 600;
 }}
@@ -547,25 +550,22 @@ QToolBar#mainToolbar QToolButton[groupStart="true"] {{
 QToolBar#mainToolbar QToolButton[segPos="left"] {{
     border-radius: 7px;
     padding: 2px 10px;
-    margin-left: 18px;
-    margin-right: 1px;
-    color: {t.muted};
+    margin: 0px;
+    color: {t.toolbar_text};
     font-weight: 600;
 }}
 QToolBar#mainToolbar QToolButton[segPos="middle"] {{
     border-radius: 7px;
     padding: 2px 10px;
-    margin-left: 1px;
-    margin-right: 1px;
-    color: {t.muted};
+    margin: 0px;
+    color: {t.toolbar_text};
     font-weight: 600;
 }}
 QToolBar#mainToolbar QToolButton[segPos="right"] {{
     border-radius: 7px;
     padding: 2px 10px;
-    margin-left: 1px;
-    margin-right: 0px;
-    color: {t.muted};
+    margin: 0px;
+    color: {t.toolbar_text};
     font-weight: 600;
 }}
 QToolBar#mainToolbar QToolButton[segPos="left"]:hover,
@@ -575,16 +575,14 @@ QToolBar#mainToolbar QToolButton[segPos="right"]:hover {{
     border-color: transparent;
     color: {t.text};
 }}
-QToolBar#mainToolbar QToolButton[segActive="true"] {{
+QToolBar#mainToolbar QToolButton[segActive="true"],
+QToolBar#mainToolbar QToolButton[segActive="true"]:checked,
+QToolBar#mainToolbar QToolButton[segActive="true"]:hover,
+QToolBar#mainToolbar QToolButton[segActive="true"]:checked:hover {{
     background-color: {t.seg_active_bg};
     border: 1px solid {t.seg_active_border};
     color: {t.seg_active_text};
     font-weight: 600;
-}}
-QToolBar#mainToolbar QToolButton[segActive="true"]:hover {{
-    background-color: {t.seg_active_bg};
-    border: 1px solid {t.seg_active_border};
-    color: {t.seg_active_text};
 }}
 
 QSplitter::handle {{
@@ -680,6 +678,14 @@ QTableView#csvTable QTableCornerButton::section {{
     border: none;
     border-right: 1px solid {t.gutter_border};
     border-bottom: 2px solid {t.csv_head_border};
+}}
+
+QTextBrowser#markdownPreview {{
+    background-color: {t.canvas_bg};
+    color: {t.editor_text};
+    border: none;
+    selection-background-color: {t.sel_bg};
+    selection-color: {t.sel_text};
 }}
 
 QTabWidget#editorTabs Viewer,

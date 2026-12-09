@@ -195,6 +195,8 @@ def test_toolbar_segmented_mode_tracks_text_and_csv_views(tmp_path, monkeypatch)
         toolbar = window.findChild(QToolBar, "mainToolbar")
         text_btn = toolbar.widgetForAction(window._text_action)
         table_btn = toolbar.widgetForAction(window._table_action)
+        preview_btn = toolbar.widgetForAction(window.markdown_action)
+        assert text_btn.isVisible() and table_btn.isVisible() and not preview_btn.isVisible()
         assert text_btn.property("segActive") is True
         assert table_btn.property("segActive") is False
 
@@ -218,6 +220,10 @@ def test_all_themes_produce_valid_palettes_stylesheets_and_icons():
         assert palette.base().color() != palette.alternateBase().color()
         qss = theme_module.build_stylesheet(theme)
         assert theme.accent in qss and theme.canvas_bg in qss
+        assert theme.seg_active_bg == theme.accent
+        assert theme.seg_active_text == theme.accent_text
+        assert theme.seg_active_bg != theme.seg_bg
+        assert theme.seg_active_bg != theme.toolbar_bg
         for icon_name in ("new", "open", "save", "undo", "redo", "text", "table", "split"):
             icon = theme_module.toolbar_icon(icon_name, theme.toolbar_text, theme.accent, theme.disabled_text)
             assert not icon.pixmap(QSize(16, 16)).isNull()

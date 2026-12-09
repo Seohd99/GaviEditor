@@ -469,17 +469,22 @@ def test_toolbar_preview_segment_follows_markdown_tabs(qt_app, tmp_path):
     try:
         toolbar = window.findChild(QToolBar, "mainToolbar")
         preview_button = toolbar.widgetForAction(window.markdown_action)
+        table_button = toolbar.widgetForAction(window._table_action)
         text_button = toolbar.widgetForAction(window._text_action)
         assert preview_button.property("segPos") == "right"
         assert window.markdown_action.iconText() == "미리보기"
+        assert not text_button.isVisible() and not table_button.isVisible() and not preview_button.isVisible()
         window.open_paths([str(plain)])
         wait_for(qt_app, lambda: window.current_session() is not None and window.current_session().first_page)
         assert not window.markdown_action.isEnabled()
+        assert not text_button.isVisible() and not table_button.isVisible() and not preview_button.isVisible()
         window.open_paths([str(notes)])
         wait_for(qt_app, lambda: window.current_session().path == str(notes)
                  and window.current_session().first_page)
         session = window.current_session()
         assert window.markdown_action.isEnabled() and not window.markdown_action.isChecked()
+        assert text_button.isVisible() and preview_button.isVisible() and not table_button.isVisible()
+        assert text_button.property("segPos") == "left" and preview_button.property("segPos") == "right"
         window.markdown_action.trigger()
         wait_for(qt_app, lambda: session._markdown_view is not None)
         assert preview_button.property("segActive") is True
@@ -489,11 +494,100 @@ def test_toolbar_preview_segment_follows_markdown_tabs(qt_app, tmp_path):
         assert session._markdown_view is None
         assert text_button.property("segActive") is True
         assert preview_button.property("segActive") is False
-        # Switching to the plain tab disables the segment again.
+        # Switching to the plain tab disables and hides the mode segment again.
         window.tabs.setCurrentIndex(0)
         assert not window.markdown_action.isEnabled()
+        assert not text_button.isVisible() and not table_button.isVisible() and not preview_button.isVisible()
     finally:
         window.close()
         window._registration_pool.shutdown(wait=True)
         for pane in window._retired:
             pane.pool.shutdown(wait=True)
+
+
+@needs_native
+@pytest.mark.parametrize("open_mode", ("read", "edit"))
+def test_markdown_preview_split_hides_underlying_view_and_restores(qt_app, tmp_path, open_mode):
+    if open_mode == "edit" and not hasattr(native, "EditableDocument"):
+        pytest.skip("editable native extension not built")
+    md_path = tmp_path / "notes.md"
+    md_path.write_bytes(b"# Heading\n\nSome paragraph text.\n")
+    other_path = tmp_path / "other.md"
+    other_path.write_bytes(b"# Other\n\nSecond tab.\n")
+    fs.font_settings().set_open_mode(open_mode)
+    window = EditorWindow()
+    window.resize(960, 540)
+    window.show()
+    try:
+        window.open_paths([str(md_path)])
+        wait_for(qt_app, lambda: window.current_session() is not None
+                 and window.current_session().path == str(md_path)
+                 and window.current_session().first_page
+                 and (open_mode == "read" or window.current_session()._edit_loaded))
+        session = window.current_session()
+        window.markdown_action.trigger()
+        wait_for(qt_app, lambda: session._markdown_view is not None)
+        qt_app.processEvents()
+
+        def assert_preview_state():
+            view = session._markdown_view
+            assert view is not None
+            assert view.isVisible()
+            assert view.geometry() == session.viewer.rect()
+            assert view.testAttribute(Qt.WidgetAttribute.WA_StyledBackground) is True
+            assert session.viewer.viewport().isHidden() is True
+            assert session.viewer.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            assert session.viewer.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            if session.edit_canvas is not None:
+                assert not session.edit_canvas.hasFocus()
+            assert not session.viewer.hasFocus()
+
+        assert_preview_state()
+
+        # 1-tab split keeps the tab in the left pane and resizes cleanly.
+        window.set_split(True)
+        qt_app.processEvents()
+        assert window.tabs_of(session) is window.tabs
+        assert_preview_state()
+
+        window.set_split(False)
+        qt_app.processEvents()
+        assert window.tabs_of(session) is window.tabs
+        assert_preview_state()
+
+        # 2-tab split moves the active markdown preview tab to split_tabs and back.
+        window.open_paths([str(other_path)])
+        wait_for(qt_app, lambda: window.current_session() is not None
+                 and window.current_session().path == str(other_path)
+                 and window.current_session().first_page)
+        window.tabs.setCurrentWidget(session)
+        qt_app.processEvents()
+        window.set_split(True)
+        qt_app.processEvents()
+        assert window.tabs_of(session) is window.split_tabs
+        assert_preview_state()
+
+        window.set_split(False)
+        qt_app.processEvents()
+        assert window.tabs_of(session) is window.tabs
+        assert_preview_state()
+
+        # Closing preview restores the underlying viewer/canvas and scrollbar policies.
+        assert not session.toggle_markdown_preview()
+        qt_app.processEvents()
+        assert session._markdown_view is None
+        assert session.viewer.viewport().isHidden() is False
+        if open_mode == "read":
+            assert session.viewer.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            assert session.viewer.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+        else:
+            assert session.viewer.verticalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            assert session.viewer.horizontalScrollBarPolicy() == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+            assert session.edit_canvas.geometry() == session.viewer.viewport().rect()
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+            if pane.edit_controller is not None:
+                pane.edit_controller.wait()

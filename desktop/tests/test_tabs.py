@@ -153,9 +153,9 @@ def test_toolbar_reuses_working_menu_actions(monkeypatch):
             shortcut = action.shortcut().toString(QKeySequence.SequenceFormat.NativeText)
             if shortcut:
                 assert shortcut in toolbar.widgetForAction(action).toolTip()
-        # An expanding spacer pushes the view-mode group to the right edge.
+        # An expanding spacer pushes the right-side controls to the right edge.
         redo_right = toolbar.widgetForAction(actions[4]).geometry().right()
-        assert toolbar.widgetForAction(window._text_action).x() - redo_right > 60
+        assert toolbar.widgetForAction(window.split_action).x() - redo_right > 60
         assert toolbar.widgetForAction(actions[-1]).geometry().right() > toolbar.width() - 20
         assert window._table_action.iconText() == "표 보기"
         window._table_action.setEnabled(True)
