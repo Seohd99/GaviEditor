@@ -624,3 +624,34 @@ def test_find_previous_wraps_from_end_after_prompt_and_cancels_on_escape(tmp_pat
     finally:
         driver.stop()
         close(window, monkeypatch)
+
+
+def test_close_button_does_not_steal_default_on_reopen(tmp_path, monkeypatch):
+    path = tmp_path / "reopen.txt"
+    path.write_bytes(ONE)
+    window, pane = open_window(path, False, monkeypatch)
+    try:
+        dialog = open_dialog(window, "F")
+        assert dialog.find_next_button.isDefault()
+        assert not dialog.close_button.isDefault()
+
+        QTest.mouseClick(dialog.close_button, Qt.MouseButton.LeftButton)
+        wait_for(lambda: not dialog.isVisible())
+
+        window.activateWindow()
+        pane.viewer.setFocus()
+        wait_for(lambda: QApplication.activeWindow() is window)
+
+        reopened = open_dialog(window, "F")
+        assert reopened is dialog
+        assert reopened.find_next_button.isDefault()
+        assert not reopened.close_button.isDefault()
+        assert QApplication.focusWidget() is reopened.find_edit
+
+        QTest.keyClicks(reopened.find_edit, "foo")
+        press(ENTER)
+        settle(pane)
+        assert reopened.isVisible()
+        assert current_match(pane) == match_at(pane, ONE, 0)
+    finally:
+        close(window, monkeypatch)

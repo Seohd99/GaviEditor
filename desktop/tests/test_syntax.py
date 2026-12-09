@@ -480,11 +480,18 @@ def test_toolbar_preview_segment_follows_markdown_tabs(qt_app, tmp_path):
         assert not text_button.isVisible() and not table_button.isVisible() and not preview_button.isVisible()
         window.open_paths([str(notes)])
         wait_for(qt_app, lambda: window.current_session().path == str(notes)
-                 and window.current_session().first_page)
+                 and window.current_session().first_page
+                 and window.current_session()._markdown_view is not None)
         session = window.current_session()
-        assert window.markdown_action.isEnabled() and not window.markdown_action.isChecked()
+        assert window.markdown_action.isEnabled() and window.markdown_action.isChecked()
         assert text_button.isVisible() and preview_button.isVisible() and not table_button.isVisible()
         assert text_button.property("segPos") == "left" and preview_button.property("segPos") == "right"
+        assert preview_button.property("segActive") is True
+        assert text_button.property("segActive") is False
+        window._text_action.trigger()
+        assert session._markdown_view is None
+        assert text_button.property("segActive") is True
+        assert preview_button.property("segActive") is False
         window.markdown_action.trigger()
         wait_for(qt_app, lambda: session._markdown_view is not None)
         assert preview_button.property("segActive") is True
@@ -492,12 +499,34 @@ def test_toolbar_preview_segment_follows_markdown_tabs(qt_app, tmp_path):
         assert window.markdown_action.isChecked()
         window._text_action.trigger()
         assert session._markdown_view is None
-        assert text_button.property("segActive") is True
-        assert preview_button.property("segActive") is False
         # Switching to the plain tab disables and hides the mode segment again.
         window.tabs.setCurrentIndex(0)
         assert not window.markdown_action.isEnabled()
         assert not text_button.isVisible() and not table_button.isVisible() and not preview_button.isVisible()
+    finally:
+        window.close()
+        window._registration_pool.shutdown(wait=True)
+        for pane in window._retired:
+            pane.pool.shutdown(wait=True)
+
+
+@needs_native
+def test_oversized_markdown_opens_in_text_view_without_warning(qt_app, tmp_path):
+    big = tmp_path / "big.md"
+    big.write_bytes(b"# Title\n" + b"x\n" * (syntax.MARKDOWN_PREVIEW_LIMIT // 2 + 1))
+    fs.font_settings().set_open_mode("read")
+    window = EditorWindow()
+    window.resize(900, 400)
+    window.show()
+    try:
+        window.open_paths([str(big)])
+        wait_for(qt_app, lambda: window.current_session() is not None and window.current_session().first_page)
+        qt_app.processEvents()
+        session = window.current_session()
+        assert not session.markdown_preview_active()
+        assert not window.markdown_action.isChecked()
+        assert window.markdown_action.isEnabled()
+        assert "1 MiB" not in session.statusBar().currentMessage()
     finally:
         window.close()
         window._registration_pool.shutdown(wait=True)
@@ -523,10 +552,9 @@ def test_markdown_preview_split_hides_underlying_view_and_restores(qt_app, tmp_p
         wait_for(qt_app, lambda: window.current_session() is not None
                  and window.current_session().path == str(md_path)
                  and window.current_session().first_page
-                 and (open_mode == "read" or window.current_session()._edit_loaded))
+                 and (open_mode == "read" or window.current_session()._edit_loaded)
+                 and window.current_session()._markdown_view is not None)
         session = window.current_session()
-        window.markdown_action.trigger()
-        wait_for(qt_app, lambda: session._markdown_view is not None)
         qt_app.processEvents()
 
         def assert_preview_state():

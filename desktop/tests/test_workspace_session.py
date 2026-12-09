@@ -411,7 +411,8 @@ def test_restore_keeps_edit_caret_manual_encoding_table_and_preview(tmp_path, li
         grid.start_csv(b",")
         wait_until(app, lambda: grid.csv_view is not None and grid._csv_separator == b",")
         preview = open_in(app, window, note)
-        preview.toggle_markdown_preview()
+        if not preview.markdown_preview_active():
+            preview.toggle_markdown_preview()
         wait_until(app, lambda: preview.markdown_preview_active())
         state = window.session_state(fresh=True)
         session._write(session.snapshot(fresh=True))

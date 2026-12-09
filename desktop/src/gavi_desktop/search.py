@@ -484,7 +484,7 @@ class FindReplaceDialog(QDialog):
         self.replace_all_button = QPushButton(tr("모두 바꾸기(&A)"), self)
         self.close_button = QPushButton(tr("닫기"), self)
         # A clicked button keeps focus; Enter must still mean "find next".
-        for button in (self.find_prev_button, self.select_all_button, self.replace_button, self.replace_all_button):
+        for button in (self.find_prev_button, self.select_all_button, self.replace_button, self.replace_all_button, self.close_button):
             button.setAutoDefault(False)
 
         self._form = QFormLayout()
@@ -598,6 +598,7 @@ class FindReplaceDialog(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
+        self.find_next_button.setDefault(True)
         self.switch_mode(focus_replace)
 
     def set_status(self, message):

@@ -1324,6 +1324,8 @@ class Window(QMainWindow):
         elif self._layout_pending:
             self._layout_pending = False
             self.viewer.refresh_layout()
+        if self._markdown_view is not None:
+            self._markdown_view.setGeometry(self.viewer.rect())
 
     def _action(self, menu, name, shortcut, callback):
         action = QAction(name, self)
@@ -2927,10 +2929,13 @@ class Window(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
         self._markdown_view = view
+        self.first_page = True
         self.viewer.installEventFilter(self)
         view.show()
         view.raise_()
-        if self.isVisible():
+        top = self.window()
+        is_active_session = self.isWindow() or (hasattr(top, "current_session") and top.current_session() is self)
+        if self.isVisible() and is_active_session:
             view.setFocus()
         self.statusBar().showMessage(tr("Markdown 미리보기"))
         self.view_mode_changed.emit()
@@ -5709,6 +5714,8 @@ class EditorWindow(QMainWindow):
             # Wait for the open to succeed: a failed open closes its own tab,
             # and the window must not be left without the launch tab.
             session.file_opened.connect(self._replace_startup_document)
+        from .syntax import MARKDOWN_PREVIEW_LIMIT
+
         if mode == "edit":
             def start_edit_after_open():
                 session.file_opened.disconnect(start_edit_after_open)
@@ -5717,12 +5724,42 @@ class EditorWindow(QMainWindow):
                 def start_if_current():
                     if (not session._closed and session.generation == generation and
                             session.reader is reader and session.edit_controller is None):
-                        session.begin_edit()
+                        if (session.supports_markdown_preview() and reader is not None and
+                                reader.size <= MARKDOWN_PREVIEW_LIMIT):
+                            def open_preview():
+                                if (not session._closed and session.edit_controller is not None and
+                                        session.supports_markdown_preview() and session.csv_view is None and
+                                        not session.markdown_preview_active() and
+                                        session.size <= MARKDOWN_PREVIEW_LIMIT):
+                                    session.toggle_markdown_preview()
+
+                            session._edit_load_callbacks.append(open_preview)
+                            if not session.begin_edit():
+                                session._edit_load_callbacks.remove(open_preview)
+                        else:
+                            session.begin_edit()
 
                 # Let the read-only open finish before its indexing is cancelled.
                 QTimer.singleShot(0, start_if_current)
 
             session.file_opened.connect(start_edit_after_open)
+        else:
+            def open_default_view():
+                session.file_opened.disconnect(open_default_view)
+                generation, reader = session.generation, session.reader
+                if (session.supports_markdown_preview() and reader is not None and
+                        reader.size <= MARKDOWN_PREVIEW_LIMIT):
+                    def open_preview_if_current():
+                        if (not session._closed and session.generation == generation and
+                                session.reader is reader and session.edit_controller is None and
+                                session.supports_markdown_preview() and
+                                not session.markdown_preview_active() and
+                                reader.size <= MARKDOWN_PREVIEW_LIMIT):
+                            session.toggle_markdown_preview()
+
+                    QTimer.singleShot(0, open_preview_if_current)
+
+            session.file_opened.connect(open_default_view)
         session.open_file(document.path)
 
     def _document_of(self, session):

@@ -686,3 +686,42 @@ def test_cell_focus_exit_and_edit_preserve_column_widths_without_blank_reset(tmp
         assert not resets
     finally:
         close(window)
+
+
+def test_csv_opens_in_text_view_by_default_in_edit_and_read_modes(tmp_path, monkeypatch):
+    from gavi_desktop import font_settings as fs
+
+    monkeypatch.setitem(sys.modules, "gavi_core", core)
+    path = tmp_path / "auto.csv"
+    path.write_bytes(b"col1,col2\n1,2\n")
+    app = QApplication.instance() or QApplication([])
+
+    fs.font_settings().set_open_mode("edit")
+    edit_win = EditorWindow()
+    edit_win.show()
+    try:
+        edit_win.open_paths([str(path)])
+        wait_for(app, lambda: edit_win.current_session() is not None
+                 and edit_win.current_session().first_page
+                 and edit_win.current_session()._edit_loaded)
+        app.processEvents()
+        edit_pane = edit_win.current_session()
+        assert edit_pane.csv_view is None
+        assert edit_win._toolbar.widgetForAction(edit_win._table_action).isVisible()
+        assert edit_win._toolbar.widgetForAction(edit_win._text_action).property("segActive") is True
+    finally:
+        close(edit_win)
+
+    fs.font_settings().set_open_mode("read")
+    read_win = EditorWindow()
+    read_win.show()
+    try:
+        read_win.open_paths([str(path)])
+        wait_for(app, lambda: read_win.current_session() is not None and read_win.current_session().first_page)
+        app.processEvents()
+        read_pane = read_win.current_session()
+        assert read_pane.csv_view is None
+        assert read_win._toolbar.widgetForAction(read_win._table_action).isVisible()
+        assert read_win._toolbar.widgetForAction(read_win._text_action).property("segActive") is True
+    finally:
+        close(read_win)
