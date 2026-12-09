@@ -311,13 +311,17 @@ def main():
                          markdown_pane.viewer._syntax.line_ranges(0, "# Smoke title"), "native Markdown highlighting")
                 if not window.markdown_action.isEnabled():
                     raise RuntimeError("Packaged Markdown preview action is disabled")
-                window.markdown_action.trigger()
                 wait_for(lambda: markdown_pane._markdown_view is not None, "Markdown preview")
                 if markdown_pane._markdown_view.toPlainText() != "Smoke title\nbold text":
                     raise RuntimeError("Packaged Markdown preview content mismatch")
                 window.markdown_action.trigger()
                 if markdown_pane.markdown_preview_active():
                     raise RuntimeError("Packaged Markdown preview did not return to the source view")
+                window.markdown_action.trigger()
+                wait_for(lambda: markdown_pane._markdown_view is not None, "Markdown preview toggle")
+                window.markdown_action.trigger()
+                if markdown_pane.markdown_preview_active():
+                    raise RuntimeError("Packaged Markdown preview did not close after re-open")
             finally:
                 window.close()
                 window._registration_pool.shutdown(wait=True)
