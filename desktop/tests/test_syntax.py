@@ -305,6 +305,31 @@ def test_markdown_preview_toggle_limits_and_font(qt_app, tmp_path):
         close(window)
 
 
+@pytest.mark.parametrize("dimensions", ['width="88"', 'height="88"', 'width="99999" height="99999"'])
+def test_blocked_markdown_image_keeps_following_heading_visible(qt_app, dimensions):
+    from gavi_desktop.markdown_preview import MarkdownPreview
+
+    view = MarkdownPreview()
+    view.resize(480, 320)
+    try:
+        view.set_markdown(
+            f'<div><img src="icon.png" alt="Project icon" {dimensions} /></div>\n\n# Heading\n',
+            fs.default_font(),
+        )
+        view.show()
+        qt_app.processEvents()
+        document = view.document()
+        heading = document.find("Heading")
+        assert not heading.isNull()
+        assert document.begin().begin().fragment().charFormat().isImageFormat()
+        assert view.viewport().rect().contains(view.cursorRect(heading))
+        assert view.horizontalScrollBar().maximum() == view.verticalScrollBar().maximum() == 0
+        resource = document.resource(QTextDocument.ResourceType.ImageResource.value, QUrl("icon.png"))
+        assert isinstance(resource, QImage) and resource.isNull()
+    finally:
+        view.close()
+
+
 @needs_native
 def test_markdown_preview_closes_on_edit_and_open(qt_app, tmp_path):
     path = tmp_path / "doc.markdown"

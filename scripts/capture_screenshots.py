@@ -292,14 +292,20 @@ def main():
         tabs_md.setCurrentWidget(sess_md)
         window._set_active_tabs(tabs_md)
         _pump(qt_app, 100)
-        window.toggle_markdown_current()
+        # Small Markdown files may already be in preview when the tab opens.
+        if not sess_md.markdown_preview_active():
+            window.toggle_markdown_current()
         _wait_until(
             qt_app,
-            lambda: sess_md.markdown_preview_active(),
-            description="markdown preview active",
+            lambda: sess_md._markdown_view is not None and sess_md._markdown_view.isVisible(),
+            description="markdown preview visible",
         )
+        # Include the final code block without clipping the sample.
+        previous_size = window.size()
+        window.resize(window.width(), 840)
         _pump(qt_app, 250)
         window.grab().save(str(OUT_DIR / "markdown-preview.png"))
+        window.resize(previous_size)
 
         # 4) Dark theme ("dark" / 그라파이트 다크) in split view
         window.toggle_markdown_current()
